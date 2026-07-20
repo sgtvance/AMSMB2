@@ -33,29 +33,31 @@ extension Array where Element == SMB2Share {
         self = [srvsvc_SHARE_INFO_1](
             UnsafeBufferPointer(start: ctr1.share_info_1, count: Int(ctr1.max_count))
         ).map {
+            // A NULL unique pointer on the wire leaves `utf8` nil (e.g. a share
+            // with no remark); don't crash on it.
             SMB2Share(
-                name: .init(cString: $0.netname.utf8),
+                name: $0.netname.utf8.map { String(cString: $0) } ?? "",
                 props: .init(rawValue: $0.type),
-                comment: .init(cString: $0.remark.utf8)
+                comment: $0.remark.utf8.map { String(cString: $0) } ?? ""
             )
         }
     }
 }
 
 extension Array where Element == SMB2FileChangeInfo {
-    init(_: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
+    init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
         var result = [SMB2FileChangeInfo]()
-        dataPtr?.withMemoryRebound(to: smb2_file_notify_change_information.self, capacity: 1) { ptr in
-            var ptr = ptr
-            if ptr.pointee.name != nil {
-                result.append(.init(ptr.pointee))
-            }
-            
-            while ptr.pointee.next != nil {
-                if ptr.pointee.name != nil {
-                    result.append(.init(ptr.pointee))
+        if let dataPtr {
+            let head = dataPtr.assumingMemoryBound(to: smb2_file_notify_change_information.self)
+            // libsmb2's notify_change_cb allocates the list and transfers ownership
+            // to this callback; it must be released with the matching free function.
+            defer { free_smb2_file_notify_change_information(client.context, head) }
+            var node: UnsafeMutablePointer<smb2_file_notify_change_information>? = head
+            while let current = node {
+                if current.pointee.name != nil {
+                    result.append(.init(current.pointee))
                 }
-                ptr = ptr.pointee.next
+                node = current.pointee.next
             }
         }
         self = result
@@ -88,6 +90,7 @@ extension DecodableResponse {
             self = try Self(data: .init())
             return
         }
+        defer { smb2_free_data(client.context, output) }
 // Check memory validity in order to prevent crash on invalid pointers
 #if canImport(Darwin)
         let pageSize = sysconf(_SC_PAGESIZE)
@@ -97,7 +100,6 @@ extension DecodableResponse {
             return
         }
 #endif
-        defer { smb2_free_data(client.context, output) }
         let data = Data(bytes: output, count: Int(reply.output_count))
         self = try Self(data: data)
     }

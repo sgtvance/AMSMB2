@@ -171,6 +171,15 @@ extension Array where Element == SMB2Share {
 
 extension RangeExpression where Bound: FixedWidthInteger {
     var int64Range: Range<Int64> {
+        // `ClosedRange.relative(to:)` computes `upperBound + 1`, which traps when
+        // the range ends at `Bound.max`; convert closed ranges manually.
+        if let closed = self as? ClosedRange<Bound> {
+            let lower = Int64(exactly: closed.lowerBound) ?? (Int64.max - 1)
+            let upper = Int64(exactly: closed.upperBound).map {
+                $0 == Int64.max ? Int64.max : $0 + 1
+            } ?? Int64.max
+            return lower..<max(lower, upper)
+        }
         let range: Range<Bound> = relative(to: 0..<Bound.max)
         let lower = Int64(exactly: range.lowerBound) ?? (Int64.max - 1)
         let upper = Int64(exactly: range.upperBound) ?? Int64.max
@@ -221,7 +230,7 @@ extension Data {
 
     func scanValue<T: FixedWidthInteger>(offset: Int, as _: T.Type) -> T? {
         guard count >= offset + MemoryLayout<T>.size else { return nil }
-        return T(littleEndian: withUnsafeBytes { $0.load(fromByteOffset: offset, as: T.self) })
+        return T(littleEndian: withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) })
     }
 
     func scanInt<T: FixedWidthInteger & SendableMetatype>(offset: Int, as _: T.Type) -> Int? {
@@ -243,7 +252,7 @@ extension String {
         if result.hasSuffix("/") || result.hasSuffix("\\") {
             result.removeLast()
         }
-        result = self + "/" + component.trimmedPath
+        result = result + "/" + component.trimmedPath
         if isDirectory && !result.hasSuffix("/") {
             result += "/"
         }

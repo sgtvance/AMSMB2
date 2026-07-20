@@ -64,10 +64,13 @@ enum MSRPC {
                 }
 
                 // Getting utf16le data, omitting nul char
-                let nameStringData = data.dropFirst(offset).prefix((nameActualCount - 1) * 2)
-                let nameString: String =
-                    nameActualCount > 1
-                        ? (String(data: nameStringData, encoding: .utf16LittleEndian) ?? "") : ""
+                let nameString: String
+                if nameActualCount > 1 {
+                    let nameStringData = data.dropFirst(offset).prefix((nameActualCount - 1) * 2)
+                    nameString = String(data: nameStringData, encoding: .utf16LittleEndian) ?? ""
+                } else {
+                    nameString = ""
+                }
 
                 offset += nameActualCount * 2
                 if nameActualCount % 2 == 1 {
@@ -85,10 +88,13 @@ enum MSRPC {
                 }
 
                 // Getting utf16le data, omitting nul char
-                let commentStringData = data.dropFirst(offset).prefix((commentActualCount - 1) * 2)
-                let commentString: String =
-                    commentActualCount > 1
-                        ? (String(data: commentStringData, encoding: .utf16LittleEndian) ?? "") : ""
+                let commentString: String
+                if commentActualCount > 1 {
+                    let commentStringData = data.dropFirst(offset).prefix((commentActualCount - 1) * 2)
+                    commentString = String(data: commentStringData, encoding: .utf16LittleEndian) ?? ""
+                } else {
+                    commentString = ""
+                }
 
                 offset += commentActualCount * 2
 

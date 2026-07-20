@@ -236,7 +236,9 @@ extension IOCtl {
             let printLen = UInt16(printData.count)
             return [
                 .init(value: reparseTag),
-                .init(value: UInt16(substituteData.count + printData.count)),
+                // ReparseDataLength covers the four offset/length fields, flags
+                // and the path buffer (MS-FSCC 2.1.2.4), not just the paths.
+                .init(value: UInt16(substituteData.count + printData.count + 12)),
                 .init(value: 0 as UInt16), // reserved
                 .init(value: 0 as UInt16), // substitute offset
                 .init(value: substituteLen),
