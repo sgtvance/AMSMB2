@@ -393,7 +393,11 @@ extension SMB2Manager {
             return
         }
 
-        let range = length >= 0 ? offset..<(offset + Int64(length)) : offset..<Int64.max
+        // Clamp so a huge length (e.g. NSIntegerMax) with a nonzero offset
+        // reads to end-of-file instead of overflow-trapping.
+        let upperBound = offset > Int64.max - Int64(length >= 0 ? length : 0)
+            ? Int64.max : offset + Int64(length >= 0 ? length : 0)
+        let range = length >= 0 ? offset..<upperBound : offset..<Int64.max
         contents(
             atPath: path, range: range, progress: progress,
             completionHandler: convert(completionHandler)

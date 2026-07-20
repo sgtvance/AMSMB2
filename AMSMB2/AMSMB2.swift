@@ -71,9 +71,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         c.append((label: "url", value: url))
         c.append((label: "isConnected", value: (client?.isActive ?? false)))
         c.append((label: "timeout", value: _timeout))
-        if _domain.isEmpty { c.append((label: "domain", value: _domain)) }
-        if _workstation.isEmpty { c.append((label: "workstation", value: _workstation)) }
-        if _workstation.isEmpty { c.append((label: "workstation", value: _workstation)) }
+        if !_domain.isEmpty { c.append((label: "domain", value: _domain)) }
+        if !_workstation.isEmpty { c.append((label: "workstation", value: _workstation)) }
         c.append((label: "user", value: _user))
         if let connectedShare = client?.share { c.append((label: "share", value: connectedShare)) }
 
@@ -288,8 +287,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     ) {
         q.async {
             do {
-                self.connectLock.lock()
-                defer { self.connectLock.unlock() }
+                // Wait for queued operations BEFORE taking connectLock: a queued
+                // connectShare counts as an operation and needs connectLock, so
+                // waiting while holding the lock deadlocks both sides.
                 if gracefully {
                     self.operationLock.lock()
                     while self.operationCount > 0 {
@@ -297,6 +297,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     }
                     self.operationLock.unlock()
                 }
+                self.connectLock.lock()
+                defer { self.connectLock.unlock() }
                 try self.client?.disconnect()
                 self.client = nil
                 completionHandler?(nil)
@@ -563,7 +565,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     stat.smb2_mtime_nsec = .init($0.tv_nsec)
                 }
             case .attributeModificationDateKey:
-                attributes.contentModificationDate.map(timespec.init).map {
+                attributes.attributeModificationDate.map(timespec.init).map {
                     stat.smb2_ctime = .init($0.tv_sec)
                     stat.smb2_ctime_nsec = .init($0.tv_nsec)
                 }
@@ -1000,9 +1002,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         let (result, continuation) = AsyncThrowingStream<Data, any Error>.makeStream(bufferingPolicy: .unbounded)
         
         queue { [client] in
-            guard let client = client else { return }
             var offset = range.lowerBound
             do {
+                let client = try client.unwrap()
                 let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
                 try file.seek(offset: range.lowerBound, from: .start)
                 while offset < range.upperBound {
@@ -1014,7 +1016,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     if data.isEmpty {
                         break
                     }
-                    continuation.yield(data.prefix(Int(range.upperBound - offset)))
+                    let remaining = range.upperBound - offset
+                    let chunk = Int64(data.count) > remaining ? Data(data.prefix(Int(remaining))) : data
+                    // Stop reading from the server when the consumer cancelled
+                    // or abandoned the stream.
+                    if case .terminated = continuation.yield(chunk) {
+                        break
+                    }
                     offset += Int64(data.count)
                 }
                 continuation.finish()
@@ -1439,8 +1447,10 @@ extension SMB2Manager {
     }
 
     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
+        // Do NOT assign self.client here: connectShare assigns the returned
+        // client under connectLock, and the temporary IPC$ connection used by
+        // listShares must never replace the active share connection.
         let client = try SMB2Client()
-        self.client = client
         initClient(client, encrypted: encrypted)
         let server = url.host! + (url.port.map { ":\($0)" } ?? "")
         try client.connect(server: server, share: shareName, user: _user)
@@ -1555,16 +1565,22 @@ extension SMB2Manager {
             var totalCopied: Int64 = 0
             for item in list {
                 let itemPath = try item.path.unwrap()
+                // Compare trimmed against trimmed, or the anchored match fails
+                // for source paths with a leading path separator.
                 let destPath = itemPath.trimmedPath
-                    .replacingOccurrences(of: path, with: toPath, options: .anchored)
+                    .replacingOccurrences(
+                        of: path.trimmedPath, with: toPath.trimmedPath, options: .anchored
+                    )
                 if item.isDirectory {
                     try client.mkdir(destPath)
                 } else {
                     let bytes = try handle(
                         client, itemPath, destPath
-                    ) { [totalCopied] bytes, _, _ -> Int64? in
+                    ) { [totalCopied] bytes, soFar, _ -> Int64? in
                         if let progress {
-                            return progress(totalCopied + Int64(bytes), overallSize) ? bytes : nil
+                            // soFar is the cumulative offset within the current
+                            // file; bytes is only the last chunk's length.
+                            return progress(totalCopied + soFar, overallSize) ? bytes : nil
                         } else {
                             return bytes
                         }
@@ -1597,22 +1613,25 @@ extension SMB2Manager {
         let sourceKey: IOCtl.RequestResumeKey = try fileSource.fcntl(command: .srvRequestResumeKey)
         // TODO: Get chunk size from server
         let chunkSize = fileSource.optimizedWriteSize
-        let chunkArray = stride(from: 0, to: UInt64(size), by: chunkSize).map {
-            IOCtl.SrvCopyChunk(
-                sourceOffset: $0, targetOffset: $0,
-                length: min(UInt32(UInt64(size) - $0), UInt32(chunkSize))
-            )
+        guard chunkSize > 0 else {
+            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
         }
         let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         var shouldContinue = true
-        for chunk in chunkArray {
+        for offset in stride(from: 0 as UInt64, to: UInt64(size), by: chunkSize) {
+            // min in UInt64 first: converting the remaining length straight to
+            // UInt32 traps for files of 4 GiB or larger.
+            let length = UInt32(min(UInt64(size) - offset, UInt64(chunkSize)))
+            let chunk = IOCtl.SrvCopyChunk(
+                sourceOffset: offset, targetOffset: offset, length: length
+            )
             let chunkCopy = IOCtl.SrvCopyChunkCopy(sourceKey: sourceKey.resumeKey, chunks: [chunk])
             try fileDest.fcntl(command: .srvCopyChunk, args: chunkCopy)
             if let progress {
                 shouldContinue =
-                    progress(Int64(chunk.length), Int64(chunk.sourceOffset) + Int64(chunk.length), size) != nil
+                    progress(Int64(length), Int64(offset) + Int64(length), size) != nil
             }
-            
+
             if !shouldContinue {
                 break
             }
@@ -1712,6 +1731,9 @@ extension SMB2Manager {
             file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         }
         let chunkSize = chunkSize > 0 ? chunkSize : file.optimizedWriteSize
+        guard chunkSize > 0 else {
+            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
+        }
         var totalWritten: UInt64 = 0
 
         try stream.withOpenStream {
@@ -1728,10 +1750,6 @@ extension SMB2Manager {
                 }
 
                 totalWritten += UInt64(segment.count)
-                var offset = try file.seek(offset: 0, from: .current)
-                if offset > totalWritten {
-                    offset = Int64(totalWritten)
-                }
                 if let shouldContinue = progress?(Int64(totalWritten)), !shouldContinue {
                     break
                 }
