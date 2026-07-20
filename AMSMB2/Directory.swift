@@ -37,8 +37,11 @@ final class SMB2Directory: Collection {
     func makeIterator() -> AnyIterator<smb2dirent> {
         let context = client.context
         smb2_rewinddir(context, handle)
-        return AnyIterator { [handle] in
-            smb2_readdir(context, handle)?.pointee
+        // Capture self, not just the raw handle: the iterator must keep this
+        // object (and therefore the smb2dir) alive while it is being consumed,
+        // or ARC may run deinit/closedir mid-iteration in optimized builds.
+        return AnyIterator { [self] in
+            smb2_readdir(context, self.handle)?.pointee
         }
     }
 
@@ -51,6 +54,12 @@ final class SMB2Directory: Collection {
     }
 
     var count: Int {
+        cachedCount
+    }
+
+    // The entry list is fully materialized by opendir; count it once instead
+    // of rescanning the whole directory on every endIndex/count access.
+    private lazy var cachedCount: Int = {
         let context = client.context
         let currentPos = smb2_telldir(context, handle)
         defer {
@@ -63,16 +72,23 @@ final class SMB2Directory: Collection {
             result += 1
         }
         return result
-    }
+    }()
 
-    subscript(_: Int) -> smb2dirent {
+    subscript(index: Int) -> smb2dirent {
         let context = client.context
         let currentPos = smb2_telldir(context, handle)
-        smb2_seekdir(context, handle, 0)
         defer {
             smb2_seekdir(context, handle, currentPos)
         }
-        return smb2_readdir(context, handle).pointee
+        smb2_seekdir(context, handle, 0)
+        var entry = smb2_readdir(context, handle)
+        for _ in stride(from: 0, to: index, by: 1) {
+            entry = smb2_readdir(context, handle)
+        }
+        guard let entry else {
+            preconditionFailure("SMB2Directory index \(index) out of bounds.")
+        }
+        return entry.pointee
     }
 
     func index(after index: Int) -> Int {

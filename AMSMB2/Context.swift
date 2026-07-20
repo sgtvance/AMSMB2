@@ -20,6 +20,12 @@ extension FileDescriptor {
     var isValidSocket: Bool { rawValue > 0 }
 }
 
+/// The thread-local C `errno`. At file scope the global is not shadowed by
+/// `SMB2Client.errno`, which reports the last SMB NT status instead.
+private var systemErrno: Errno {
+    Errno(rawValue: errno)
+}
+
 /// Provides synchronous operation on SMB2
 final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchecked Sendable {
     var context: UnsafeMutablePointer<smb2_context>?
@@ -51,13 +57,15 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
     }
 
     public var debugDescription: String {
-        String(reflecting: self)
+        customMirror.children
+            .map { "\($0.label ?? ""): \($0.value)" }
+            .joined(separator: " ")
     }
 
     public var customMirror: Mirror {
         var c: [(label: String?, value: Any)] = []
         if context != nil {
-            c.append((label: "server", value: server!))
+            server.map { c.append((label: "server", value: $0)) }
             c.append((label: "securityMode", value: securityMode))
             c.append((label: "authentication", value: authentication))
             clientGuid.map { c.append((label: "clientGuid", value: $0)) }
@@ -240,9 +248,13 @@ extension SMB2Client {
     func service(revents: Int32) throws {
         let result = smb2_service(context, revents)
         if result < 0 {
+            // Capture the error text and publish the nil context before
+            // destroying it, so no reader can dereference a freed pointer.
+            let description = errorString
+            let context = self.context
+            self.context = nil
             smb2_destroy_context(context)
-            context = nil
-            try POSIXError.throwIfError(result, description: errorString)
+            try POSIXError.throwIfError(result, description: description)
         }
     }
 }
@@ -390,46 +402,35 @@ extension SMB2Client {
         }
     }
     
-    private class AsyncCallbackData<T> {
-        var continuation: CheckedContinuation<T, any Error>
-        
-        init(continuation: CheckedContinuation<T, any Error>) {
-            self.continuation = continuation
-        }
-    }
-    
-    private func wait(_ cb: inout CBData) async throws {
-        let startDate = Date()
-        let source = switch try whichEvents() {
-        case Int16(POLL_IN):
-            DispatchSource.makeReadSource(fileDescriptor: fileDescriptor.rawValue)
-        case Int16(POLL_OUT):
-            DispatchSource.makeWriteSource(fileDescriptor: fileDescriptor.rawValue)
-        default:
-            throw POSIXError(errno, description: errorString)
-        }
-        source.setEventHandler {
-            return
-        }
-        
-    }
     private func wait_for_reply(_ cb: inout CBData) throws {
         let startDate = Date()
         while !cb.isFinished {
             var pfd = pollfd()
             pfd.fd = fileDescriptor.rawValue
             pfd.events = try whichEvents()
-            if pfd.fd < 0 || (poll(&pfd, 1, 1000) < 0 && errno != .resourceTemporarilyUnavailable) {
-                throw POSIXError(errno, description: errorString)
+            guard pfd.fd >= 0 else {
+                throw POSIXError(.socketNotConnected, description: errorString)
             }
-            
+            if poll(&pfd, 1, 1000) < 0 {
+                // Unqualified `errno` here resolves to the NT-status-derived
+                // instance property; the C errno set by poll() must be read
+                // explicitly, and transient interruptions must be retried.
+                let pollError = systemErrno
+                switch pollError {
+                case .interrupted, .resourceTemporarilyUnavailable:
+                    break
+                default:
+                    throw POSIXError(pollError, description: errorString)
+                }
+            }
+
             if pfd.revents == 0 {
                 if timeout > 0, Date().timeIntervalSince(startDate) > timeout {
                     throw POSIXError(.timedOut, description: nil)
                 }
                 continue
             }
-            
+
             try service(revents: Int32(pfd.revents))
         }
     }

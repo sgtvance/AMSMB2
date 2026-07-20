@@ -121,11 +121,14 @@ final class SMB2FileHandle: @unchecked Sendable {
                 req.create_disposition = createDisposition.rawValue
                 req.create_options = createOptions.rawValue
                 req.name = path
-                leaseData.withUnsafeMutableBytes {
+                // smb2_cmd_create_async copies the create context into the pdu
+                // synchronously, but the buffer pointer is only valid inside
+                // this closure — the call must happen here, not after it.
+                return leaseData.withUnsafeMutableBytes {
                     req.create_context = $0.count > 0 ? $0.baseAddress?.assumingMemoryBound(to: UInt8.self) : nil
                     req.create_context_length = UInt32($0.count)
+                    return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
                 }
-                return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }
         }
         try self.init(fileDescriptor: result.rawValue, on: client)
@@ -151,7 +154,10 @@ final class SMB2FileHandle: @unchecked Sendable {
     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
         self.client = client
         var fileDescriptor = fileDescriptor
-        self.handle = smb2_fh_from_file_id(client.context, &fileDescriptor)
+        guard let handle = smb2_fh_from_file_id(client.context, &fileDescriptor) else {
+            throw POSIXError(.noMemory, description: "Failed to allocate file handle.")
+        }
+        self.handle = handle
     }
 
     // This initializer does not support O_SYMLINK.
@@ -265,7 +271,9 @@ final class SMB2FileHandle: @unchecked Sendable {
     @discardableResult
     func seek(offset: Int64, from whence: FileDescriptor.SeekOrigin) throws -> Int64 {
         let handle = try handle.unwrap()
-        let result = smb2_lseek(client.context, handle, offset, whence.rawValue, nil)
+        let result = try client.withThreadSafeContext { context in
+            smb2_lseek(context, handle, offset, whence.rawValue, nil)
+        }
         try POSIXError.throwIfError(result, description: client.errorString)
         return result
     }
@@ -277,7 +285,10 @@ final class SMB2FileHandle: @unchecked Sendable {
 
         let handle = try handle.unwrap()
         let count = length > 0 ? length : optimizedReadSize
-        var buffer = Data(repeating: 0, count: count)
+        guard count > 0 else {
+            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
+        }
+        var buffer = Data(count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
                 smb2_read_async(
@@ -285,7 +296,8 @@ final class SMB2FileHandle: @unchecked Sendable {
                 )
             }
         }
-        return Data(buffer.prefix(Int(result)))
+        buffer.removeSubrange(Int(result)...)
+        return buffer
     }
 
     func read(toAbsoluteOffset offset: UInt64, length: Int = 0) throws -> Data {
@@ -295,7 +307,10 @@ final class SMB2FileHandle: @unchecked Sendable {
 
         let handle = try handle.unwrap()
         let count = length > 0 ? length : optimizedReadSize
-        var buffer = Data(repeating: 0, count: count)
+        guard count > 0 else {
+            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
+        }
+        var buffer = Data(count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
                 smb2_pread_async(
@@ -304,7 +319,8 @@ final class SMB2FileHandle: @unchecked Sendable {
                 )
             }
         }
-        return buffer.prefix(Int(result))
+        buffer.removeSubrange(Int(result)...)
+        return buffer
     }
 
     var maxWriteSize: Int {
@@ -321,7 +337,8 @@ final class SMB2FileHandle: @unchecked Sendable {
         )
 
         let handle = try handle.unwrap()
-        let result = try Data(data).withUnsafeBytes { buffer in
+        let buffer = data as? Data ?? Data(data)
+        let result = try buffer.withUnsafeBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
                 smb2_write_async(
                     context, handle, buffer.baseAddress, .init(buffer.count), SMB2Client.generic_handler, cbPtr
@@ -338,7 +355,8 @@ final class SMB2FileHandle: @unchecked Sendable {
         )
 
         let handle = try handle.unwrap()
-        let result = try Data(data).withUnsafeBytes { buffer in
+        let buffer = data as? Data ?? Data(data)
+        let result = try buffer.withUnsafeBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
                 smb2_pwrite_async(
                     context, handle, buffer.baseAddress, .init(buffer.count), offset, SMB2Client.generic_handler,
@@ -379,6 +397,11 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
     
     func changeNotify(for type: SMB2FileChangeType) throws -> [SMB2FileChangeInfo] {
+        let handle = try self.handle.unwrap()
+        // With loop == 0, libsmb2's notify_change_cb closes and frees this
+        // handle itself once the request completes; drop our reference first
+        // so close()/deinit can't close it a second time (use-after-free).
+        self.handle = nil
         let (_, result) = try client.async_await(dataHandler: [SMB2FileChangeInfo].init) { context, dataPtr in
             smb2_notify_change_filehandle_async(
                 context, handle,
@@ -397,7 +420,12 @@ final class SMB2FileHandle: @unchecked Sendable {
         command: IOCtl.Command, args: DataType = Data()
     ) throws -> R {
         defer { withExtendedLifetime(args) {} }
-        var inputBuffer = [UInt8](args)
+        // Build the buffer from contiguous regions; converting an
+        // EncodableArgument element-by-element re-encodes every field per byte.
+        var inputBuffer = Data(capacity: args.count)
+        for region in args.regions {
+            region.withUnsafeBytes { inputBuffer.append(contentsOf: $0) }
+        }
         return try inputBuffer.withUnsafeMutableBytes { buf in
             var req = smb2_ioctl_request(
                 ctl_code: command.rawValue,
