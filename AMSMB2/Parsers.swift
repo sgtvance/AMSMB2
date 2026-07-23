@@ -90,16 +90,19 @@ extension DecodableResponse {
             self = try Self(data: .init())
             return
         }
-        defer { smb2_free_data(client.context, output) }
 // Check memory validity in order to prevent crash on invalid pointers
 #if canImport(Darwin)
         let pageSize = sysconf(_SC_PAGESIZE)
         let base = UnsafeMutableRawPointer(bitPattern: (size_t(bitPattern: output) / pageSize) * pageSize)
         if msync(base, pageSize, MS_ASYNC) != 0 {
+            // The pointer is not backed by mapped memory: freeing it would
+            // crash exactly like reading it (smb2_free_data dereferences a
+            // header derived from it), so deliberately leak on this path.
             self = try Self(data: .init())
             return
         }
 #endif
+        defer { smb2_free_data(client.context, output) }
         let data = Data(bytes: output, count: Int(reply.output_count))
         self = try Self(data: data)
     }

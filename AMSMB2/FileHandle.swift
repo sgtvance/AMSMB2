@@ -296,7 +296,9 @@ final class SMB2FileHandle: @unchecked Sendable {
                 )
             }
         }
-        buffer.removeSubrange(Int(result)...)
+        // Clamp: a misbehaving server could report more bytes than requested,
+        // and an unclamped range would trap instead of truncating.
+        buffer.removeSubrange(min(Int(result), buffer.count)...)
         return buffer
     }
 
@@ -319,7 +321,7 @@ final class SMB2FileHandle: @unchecked Sendable {
                 )
             }
         }
-        buffer.removeSubrange(Int(result)...)
+        buffer.removeSubrange(min(Int(result), buffer.count)...)
         return buffer
     }
 
