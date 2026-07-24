@@ -314,19 +314,22 @@ extension SMB2Client {
 
 extension SMB2Client {
     func stat(_ path: String) throws -> smb2_stat_64 {
-        var st = smb2_stat_64()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_stat_async(context, path.trimmedPath, &st, SMB2Client.generic_handler, cbPtr)
+        // libsmb2 writes through this pointer when the reply arrives; heap
+        // storage pinned via keepAlive survives an abandoned (timed-out) wait,
+        // where a stack out-parameter would dangle.
+        let st = CAllocation(smb2_stat_64())
+        try async_await(keepAlive: [st]) { context, cbPtr -> Int32 in
+            smb2_stat_async(context, path.trimmedPath, st.pointer, SMB2Client.generic_handler, cbPtr)
         }
-        return st
+        return st.pointer.pointee
     }
 
     func statvfs(_ path: String) throws -> smb2_statvfs {
-        var st = smb2_statvfs()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_statvfs_async(context, path.trimmedPath, &st, SMB2Client.generic_handler, cbPtr)
+        let st = CAllocation(smb2_statvfs())
+        try async_await(keepAlive: [st]) { context, cbPtr -> Int32 in
+            smb2_statvfs_async(context, path.trimmedPath, st.pointer, SMB2Client.generic_handler, cbPtr)
         }
-        return st
+        return st.pointer.pointee
     }
 
     func readlink(_ path: String) throws -> String {
@@ -392,17 +395,72 @@ extension SMB2Client {
 
 // MARK: Async operation handler
 
+/// Heap storage for a C out-parameter whose pointer libsmb2 retains until the
+/// request completes; tie its lifetime to the request via `keepAlive` so a
+/// late reply can never write through a dangling pointer.
+final class CAllocation<T> {
+    let pointer: UnsafeMutablePointer<T>
+
+    init(_ value: T) {
+        self.pointer = .allocate(capacity: 1)
+        self.pointer.initialize(to: value)
+    }
+
+    deinit {
+        pointer.deinitialize(count: 1)
+        pointer.deallocate()
+    }
+}
+
+/// Malloc-backed IO buffer whose lifetime is tied to a request via
+/// `keepAlive`; on success, ownership of the bytes can be transferred into
+/// `Data` without copying.
+final class CRawBuffer {
+    private(set) var base: UnsafeMutableRawPointer?
+    let count: Int
+
+    init?(count: Int) {
+        guard count > 0, let base = malloc(count) else { return nil }
+        self.base = base
+        self.count = count
+    }
+
+    /// Transfers ownership of the allocation to the caller.
+    func take() -> UnsafeMutableRawPointer? {
+        defer { base = nil }
+        return base
+    }
+
+    deinit {
+        if let base {
+            free(base)
+        }
+    }
+}
+
 extension SMB2Client {
+    /// Callback state passed to libsmb2 as a +1-retained opaque pointer.
+    /// `generic_handler` consumes (releases) it exactly once when the callback
+    /// fires — including the STATUS_SHUTDOWN callbacks `smb2_destroy_context`
+    /// delivers for every pending request — so the box and everything in
+    /// `keepAlive` stay valid no matter how late the reply arrives.
     private class CBData {
         var result: Int32 = .init(NTStatus.success.rawValue)
         var isFinished: Bool = false
+        /// Set (under the context lock) when the waiting operation gave up —
+        /// timeout or poll failure — and its results are no longer wanted; a
+        /// late callback must only release the box.
+        var isAbandoned: Bool = false
         var dataHandler: ((UnsafeMutableRawPointer?) -> Void)?
+        /// Owners of buffers libsmb2 holds raw pointers into until the request
+        /// completes (out-structs, read targets, write/ioctl payloads).
+        var keepAlive: [AnyObject] = []
         var status: NTStatus {
             NTStatus(rawValue: result)
         }
     }
-    
-    private func wait_for_reply(_ cb: inout CBData) throws {
+
+    private func wait_for_reply(_ cb: CBData) throws {
         let startDate = Date()
         while !cb.isFinished {
             var pfd = pollfd()
@@ -435,16 +493,20 @@ extension SMB2Client {
         }
     }
 
-    static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
-        do {
-            guard try smb2.unwrap().pointee.fd > 0 else { return }
-            let cbdata = try cbdata.unwrap().bindMemory(to: CBData.self, capacity: 1).pointee
-            if NTStatus(rawValue: status) != .success {
-                cbdata.result = status
-            }
-            cbdata.dataHandler?(command_data)
-            cbdata.isFinished = true
-        } catch {}
+    static let generic_handler: smb2_command_cb = { _, status, command_data, cbdata in
+        guard let cbdata else { return }
+        // Balances the passRetained in async_await/async_await_pdu: this
+        // callback owns the box and releases it when the scope ends. It must
+        // consume the box unconditionally — including for the STATUS_SHUTDOWN
+        // callbacks delivered during context destruction — or the box and its
+        // pinned buffers leak.
+        let box = Unmanaged<CBData>.fromOpaque(cbdata).takeRetainedValue()
+        guard !box.isAbandoned else { return }
+        if NTStatus(rawValue: status) != .success {
+            box.result = status
+        }
+        box.dataHandler?(command_data)
+        box.isFinished = true
     }
 
     typealias ContextHandler<R> = (_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?)
@@ -454,19 +516,23 @@ extension SMB2Client {
     ) throws -> R
 
     @discardableResult
-    func async_await(execute handler: UnsafeContextHandler<Int32>) throws -> Int32 {
-        try async_await(dataHandler: { _, _ in }, execute: handler).result
+    func async_await(
+        keepAlive: [AnyObject] = [], execute handler: UnsafeContextHandler<Int32>
+    ) throws -> Int32 {
+        try async_await(dataHandler: { _, _ in }, keepAlive: keepAlive, execute: handler).result
     }
 
     @discardableResult
     func async_await<DataType>(
         dataHandler: @escaping ContextHandler<DataType>,
+        keepAlive: [AnyObject] = [],
         execute handler: UnsafeContextHandler<Int32>
     )
         throws -> (result: Int32, data: DataType)
     {
         try withThreadSafeContext { context -> (Int32, DataType) in
-            var cb = CBData()
+            let cb = CBData()
+            cb.keepAlive = keepAlive
             var resultData: DataType?
             var dataHandlerError: (any Error)?
             cb.dataHandler = { ptr in
@@ -476,13 +542,32 @@ extension SMB2Client {
                     dataHandlerError = error
                 }
             }
-            let result = try withUnsafeMutablePointer(to: &cb) { cb in
-                try handler(context, cb)
+            // +1 retained; consumed by generic_handler when the callback fires.
+            let cbPtr = Unmanaged.passRetained(cb).toOpaque()
+            let result: Int32
+            do {
+                result = try handler(context, cbPtr)
+            } catch {
+                // The request was never submitted; no callback will fire.
+                Unmanaged<CBData>.fromOpaque(cbPtr).release()
+                throw error
             }
-            try POSIXError.throwIfError(result, description: errorString)
-            try wait_for_reply(&cb)
+            if result < 0 {
+                // Submission failed; libsmb2 did not register the callback.
+                Unmanaged<CBData>.fromOpaque(cbPtr).release()
+                try POSIXError.throwIfError(result, description: errorString)
+            }
+            do {
+                try wait_for_reply(cb)
+            } catch {
+                // The request is still pending: the eventual callback owns the
+                // box (and its pinned buffers) and will release it. Mark it
+                // abandoned so that callback only releases, nothing more.
+                cb.isAbandoned = true
+                throw error
+            }
             let cbResult = cb.result
-            
+
             try POSIXError.throwIfError(cbResult, description: errorString)
             if let error = dataHandlerError { throw error }
             return try (cbResult, resultData.unwrap())
@@ -499,12 +584,14 @@ extension SMB2Client {
     @discardableResult
     func async_await_pdu<DataType>(
         dataHandler: @escaping ContextHandler<DataType>,
+        keepAlive: [AnyObject] = [],
         execute handler: UnsafeContextHandler<UnsafeMutablePointer<smb2_pdu>?>
     )
         throws -> (status: UInt32, data: DataType)
     {
         try withThreadSafeContext { context -> (UInt32, DataType) in
-            var cb = CBData()
+            let cb = CBData()
+            cb.keepAlive = keepAlive
             var resultData: DataType?
             var dataHandlerError: (any Error)?
             cb.dataHandler = { ptr in
@@ -514,11 +601,23 @@ extension SMB2Client {
                     dataHandlerError = error
                 }
             }
-            let pdu = try withUnsafeMutablePointer(to: &cb) { cb in
-                try handler(context, cb).unwrap()
+            // +1 retained; consumed by generic_handler when the callback fires.
+            let cbPtr = Unmanaged.passRetained(cb).toOpaque()
+            let pdu: UnsafeMutablePointer<smb2_pdu>
+            do {
+                pdu = try handler(context, cbPtr).unwrap()
+            } catch {
+                // The pdu was never queued; no callback will fire.
+                Unmanaged<CBData>.fromOpaque(cbPtr).release()
+                throw error
             }
             smb2_queue_pdu(context, pdu)
-            try wait_for_reply(&cb)
+            do {
+                try wait_for_reply(cb)
+            } catch {
+                cb.isAbandoned = true
+                throw error
+            }
 
             try cb.status.throwIfError()
             if let error = dataHandlerError { throw error }
