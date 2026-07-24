@@ -29,7 +29,28 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     fileprivate typealias CopyProgressHandler = (@Sendable
         (_ bytes: Int64, _ soFar: Int64, _ total: Int64) -> Int64?)?
 
-    fileprivate var client: SMB2Client?
+    private var _client: SMB2Client?
+    private let clientLock = NSLock()
+    /// Bounds concurrently executing operations; see `queue(_:)`.
+    fileprivate let operationSemaphore = DispatchSemaphore(value: 8)
+    /// Serial admission gate for `queue(_:)`.
+    fileprivate let operationGate = DispatchQueue(label: "smb2_operation_gate")
+
+    // `client` is read from every operation on a concurrent queue and mutated
+    // by connect/disconnect; the dedicated lock makes those accesses data-race
+    // free. (connectLock still serializes the connect/disconnect sequences.)
+    fileprivate var client: SMB2Client? {
+        get {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            return _client
+        }
+        set {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            _client = newValue
+        }
+    }
 
     /// SMB2 Share URL.
     public let url: URL
@@ -896,11 +917,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 return Data()
             }
 
-            let stream = OutputStream.toMemory()
-            try self.read(
-                client: client, path: path, range: range, to: stream, progress: progress
-            )
-            return try (stream.property(forKey: .dataWrittenToMemoryStreamKey) as? Data).unwrap()
+            // Accumulate directly instead of going through a memory stream,
+            // which cost one full copy per chunk plus one for the final data.
+            return try self.readData(client: client, path: path, range: range, progress: progress)
         }
     }
 
@@ -1393,8 +1412,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: @Sendable @escaping (_ result: Result<[SMB2FileChangeInfo], any Error>) -> Void
     ) {
         with(completionHandler: completionHandler) { client in
+            // CHANGE_NOTIFY blocks until a change occurs (or the timeout
+            // fires); running it on the shared connection would hold that
+            // connection's context lock and freeze every other operation on
+            // this manager for the whole wait. Use a dedicated connection.
+            let share = try client.share.unwrap()
+            let monitorClient = try self.connect(shareName: share, encrypted: client.seal)
+            defer { try? monitorClient.disconnect() }
+
             var options: FileDescriptor.OpenOptions = .sync
-            switch try client.stat(path).resourceType {
+            switch try monitorClient.stat(path).resourceType {
             case .directory:
                 options.insert(.directory)
             case .link:
@@ -1402,7 +1429,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             default:
                 break
             }
-            let file = try SMB2FileHandle(path: path, .readOnly, options: options, on: client)
+            let file = try SMB2FileHandle(path: path, .readOnly, options: options, on: monitorClient)
             return try file.changeNotify(for: filter)
         }
     }
@@ -1425,12 +1452,21 @@ extension SMB2Manager {
         operationLock.lock()
         operationCount += 1
         operationLock.unlock()
-        q.async {
-            closure()
-            self.operationLock.lock()
-            self.operationCount -= 1
-            self.operationLock.broadcast()
-            self.operationLock.unlock()
+        // Admit operations through a serial gate so at most `operationSemaphore`
+        // of them occupy worker threads at once (each op blocks its thread while
+        // serializing on the client's context lock per chunk). Waiting on the
+        // gate blocks a single thread, not one per queued operation; chunk-level
+        // interleaving between admitted transfers is preserved.
+        operationGate.async {
+            self.operationSemaphore.wait()
+            self.q.async {
+                closure()
+                self.operationSemaphore.signal()
+                self.operationLock.lock()
+                self.operationCount -= 1
+                self.operationLock.broadcast()
+                self.operationLock.unlock()
+            }
         }
     }
 
@@ -1611,30 +1647,43 @@ extension SMB2Manager {
         let fileSource = try SMB2FileHandle(forReadingAtPath: path, on: client)
         let size = try Int64(fileSource.fstat().smb2_size)
         let sourceKey: IOCtl.RequestResumeKey = try fileSource.fcntl(command: .srvRequestResumeKey)
-        // TODO: Get chunk size from server
-        let chunkSize = fileSource.optimizedWriteSize
-        guard chunkSize > 0 else {
-            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
-        }
+        // MS-SMB2 3.3.5.15.6 default server limits: at most 16 chunks per
+        // request, 1 MiB per chunk, 16 MiB total. Batch up to the defaults and
+        // fall back to single-chunk requests if the server rejects them.
+        let chunkSize: UInt64 = 1_048_576
+        let maxChunksPerBatch = 16
         let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         var shouldContinue = true
-        for offset in stride(from: 0 as UInt64, to: UInt64(size), by: chunkSize) {
-            // min in UInt64 first: converting the remaining length straight to
-            // UInt32 traps for files of 4 GiB or larger.
-            let length = UInt32(min(UInt64(size) - offset, UInt64(chunkSize)))
-            let chunk = IOCtl.SrvCopyChunk(
-                sourceOffset: offset, targetOffset: offset, length: length
-            )
-            let chunkCopy = IOCtl.SrvCopyChunkCopy(sourceKey: sourceKey.resumeKey, chunks: [chunk])
-            try fileDest.fcntl(command: .srvCopyChunk, args: chunkCopy)
-            if let progress {
-                shouldContinue =
-                    progress(Int64(length), Int64(offset) + Int64(length), size) != nil
+        var batchingSupported = true
+        let total = UInt64(size)
+        var offset: UInt64 = 0
+        while offset < total, shouldContinue {
+            var chunks: [IOCtl.SrvCopyChunk] = []
+            var batchEnd = offset
+            while chunks.count < (batchingSupported ? maxChunksPerBatch : 1), batchEnd < total {
+                // min in UInt64 first: converting the remaining length straight
+                // to UInt32 traps for files of 4 GiB or larger.
+                let length = UInt32(min(total - batchEnd, chunkSize))
+                chunks.append(
+                    IOCtl.SrvCopyChunk(sourceOffset: batchEnd, targetOffset: batchEnd, length: length)
+                )
+                batchEnd += UInt64(length)
             }
 
-            if !shouldContinue {
-                break
+            do {
+                let chunkCopy = IOCtl.SrvCopyChunkCopy(sourceKey: sourceKey.resumeKey, chunks: chunks)
+                try fileDest.fcntl(command: .srvCopyChunk, args: chunkCopy)
+            } catch let error as POSIXError where batchingSupported && chunks.count > 1 && error.code == .EINVAL {
+                // Server enforces stricter chunk-count/size limits than the
+                // protocol defaults; redo this range one chunk at a time.
+                batchingSupported = false
+                continue
             }
+
+            if let progress {
+                shouldContinue = progress(Int64(batchEnd - offset), Int64(batchEnd), size) != nil
+            }
+            offset = batchEnd
         }
         return shouldContinue ? size : nil
     }
@@ -1681,6 +1730,33 @@ extension SMB2Manager {
         }
 
         try client.rmdir(path)
+    }
+
+    private func readData(
+        client: SMB2Client, path: String, range: Range<Int64>, progress: ReadProgressHandler
+    ) throws -> Data {
+        let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
+        let filesize = try Int64(file.fstat().smb2_size)
+        let length = range.upperBound - range.lowerBound
+        let size = max(0, min(length, filesize - range.lowerBound))
+
+        var collected = Data(capacity: Int(size))
+        try file.seek(offset: range.lowerBound, from: .start)
+        var shouldContinue = true
+        while shouldContinue {
+            let prefCount = Int(min(Int64(file.optimizedReadSize), size - Int64(collected.count)))
+            guard prefCount > 0 else {
+                break
+            }
+
+            let data = try file.read(length: prefCount)
+            if data.isEmpty {
+                break
+            }
+            collected.append(data)
+            shouldContinue = progress?(Int64(collected.count), size) ?? true
+        }
+        return collected
     }
 
     private func read(
