@@ -28,6 +28,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     public typealias WriteProgressHandler = (@Sendable (_ bytes: Int64) -> Bool)?
     fileprivate typealias CopyProgressHandler = (@Sendable
         (_ bytes: Int64, _ soFar: Int64, _ total: Int64) -> Int64?)?
+    public typealias BatchProgressHandler = (@Sendable
+        (_ completed: Int, _ total: Int, _ currentPath: String) -> Bool)?
 
     private var _client: SMB2Client?
     private let clientLock = NSLock()
@@ -524,6 +526,79 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     }
 
     /**
+     Enumerates directory contents incrementally, yielding entries as pages
+     arrive from the server instead of materializing the whole listing first —
+     suited to rendering large directories as results stream in.
+
+     The optional `pattern` is matched **server-side** against entry names
+     using SMB wildcards (`*` and `?`), so filtered listings don't transfer
+     the full directory.
+
+     Ending iteration early (or cancelling the task) stops the enumeration.
+
+     - Parameters:
+       - atPath: path of directory to be enumerated.
+       - pattern: server-side name pattern; default `*` matches everything.
+     - Returns: an async stream of `[URLResourceKey: Any]` entries; file name
+       is stored in `.nameKey` and full path in `.pathKey`.
+     */
+    @available(swift 5.9)
+    open func enumerateDirectory(
+        atPath path: String, matching pattern: String = "*"
+    ) -> AsyncThrowingStream<[URLResourceKey: any Sendable], any Error> {
+        let (stream, continuation) = AsyncThrowingStream<[URLResourceKey: any Sendable], any Error>
+            .makeStream(bufferingPolicy: .unbounded)
+        queue {
+            do {
+                let shared = try self.acquireClient()
+                try self.withTransferClient(shared) { client in
+                    let dir = try SMB2FileHandle(
+                        path: path, .readOnly, options: [.directory], on: client
+                    )
+                    outer: while let entries = try dir.queryDirectory(pattern: pattern) {
+                        for entry in entries {
+                            if [".", ".."].contains(entry.name) { continue }
+                            var result = entry.resourceDictionary
+                            result[.pathKey] = path.appendingPath(
+                                entry.name, isDirectory: entry.isDirectory
+                            )
+                            if case .terminated = continuation.yield(result) {
+                                break outer
+                            }
+                        }
+                    }
+                }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        return stream
+    }
+
+    /**
+     Searches a directory for entries whose names match the given pattern.
+
+     Matching happens **server-side** with SMB wildcards (`*` and `?`), so only
+     matching entries are transferred — e.g. `*.pdf` on a 20k-file folder
+     returns just the PDFs.
+
+     - Parameters:
+       - atPath: path of directory to be searched.
+       - matching: server-side name pattern, e.g. `*.pdf` or `report?.docx`.
+     - Returns: An array of `[URLResourceKey: Any]` for matching entries.
+     */
+    open func searchItems(
+        atPath path: String, matching pattern: String
+    ) async throws -> [[URLResourceKey: any Sendable]] {
+        var results = [[URLResourceKey: any Sendable]]()
+        for try await entry in enumerateDirectory(atPath: path, matching: pattern) {
+            results.append(entry)
+        }
+        return results
+    }
+
+    /**
      Returns a dictionary that describes the attributes of the mounted file system on which a given path resides.
 
      - Parameters:
@@ -860,25 +935,29 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            let stat: smb2_stat_64
-            do {
-                stat = try client.stat(path)
-            } catch POSIXError.ENOLINK {
-                // `libsmb2` can not read symlink attributes using `stat`, so if we get
-                // the related error, we simply open file as reparse point then use `fstat`.
-                let file = try SMB2FileHandle(path: path, .readOnly, options: .symlink, on: client)
-                stat = try file.fstat()
-            }
-            switch stat.resourceType {
-            case .directory:
-                try self.removeDirectory(
-                    client: client, path: path, recursive: true, token: cancellationToken
-                )
-            case .file, .link:
-                try client.unlink(path, type: stat.resourceType)
-            default:
-                break
-            }
+            try self.removeSingleItem(client: client, path: path, token: cancellationToken)
+        }
+    }
+
+    private func removeSingleItem(
+        client: SMB2Client, path: String, token: SMB2CancellationToken?
+    ) throws {
+        let stat: smb2_stat_64
+        do {
+            stat = try client.stat(path)
+        } catch POSIXError.ENOLINK {
+            // `libsmb2` can not read symlink attributes using `stat`, so if we get
+            // the related error, we simply open file as reparse point then use `fstat`.
+            let file = try SMB2FileHandle(path: path, .readOnly, options: .symlink, on: client)
+            stat = try file.fstat()
+        }
+        switch stat.resourceType {
+        case .directory:
+            try removeDirectory(client: client, path: path, recursive: true, token: token)
+        case .file, .link:
+            try client.unlink(path, type: stat.resourceType)
+        default:
+            break
         }
     }
 
@@ -900,6 +979,128 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         } onCancel: {
             token.cancel()
         }
+    }
+
+    /**
+     Removes multiple files/directories, continuing past individual failures.
+
+     Items are processed in order; an item that fails is recorded and the
+     batch continues. Returning `false` from `progress` (or cancellation)
+     stops the batch after the current item, leaving the remaining items
+     untouched.
+
+     - Parameters:
+       - atPaths: paths of files or directories to be removed.
+       - progress: reports items completed so far, the batch size and the
+           path just processed. Return `true` to continue.
+     - Returns: one entry per failed item; empty when everything succeeded.
+     */
+    @discardableResult
+    open func removeItems(
+        atPaths paths: [String], progress: BatchProgressHandler = nil
+    ) async throws -> [SMB2BatchFailure] {
+        let token = SMB2CancellationToken()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.with(completionHandler: asyncHandler(continuation)) { client in
+                    try self.runBatch(paths, progress: progress, token: token) { path in
+                        try self.removeSingleItem(client: client, path: path, token: token)
+                    }
+                }
+            }
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    /**
+     Moves/renames multiple items, continuing past individual failures.
+
+     - Parameters:
+       - items: source and destination path pairs, processed in order.
+       - progress: reports items completed so far, the batch size and the
+           source path just processed. Return `true` to continue.
+     - Returns: one entry per failed item (keyed by source path); empty when
+       everything succeeded.
+     */
+    @discardableResult
+    open func moveItems(
+        _ items: [(atPath: String, toPath: String)], progress: BatchProgressHandler = nil
+    ) async throws -> [SMB2BatchFailure] {
+        let token = SMB2CancellationToken()
+        let destinations = Dictionary(uniqueKeysWithValues: items.map { ($0.atPath, $0.toPath) })
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.with(completionHandler: asyncHandler(continuation)) { client in
+                    try self.runBatch(items.map(\.atPath), progress: progress, token: token) { path in
+                        try client.rename(path, to: destinations[path].unwrap())
+                    }
+                }
+            }
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    /**
+     Copies multiple items server-side, continuing past individual failures.
+
+     - Parameters:
+       - items: source and destination path pairs, processed in order.
+       - recursive: copies directory structures if a source is a directory.
+       - progress: reports items completed so far, the batch size and the
+           source path just processed. Return `true` to continue.
+     - Returns: one entry per failed item (keyed by source path); empty when
+       everything succeeded.
+     */
+    @discardableResult
+    open func copyItems(
+        _ items: [(atPath: String, toPath: String)], recursive: Bool,
+        progress: BatchProgressHandler = nil
+    ) async throws -> [SMB2BatchFailure] {
+        let token = SMB2CancellationToken()
+        let destinations = Dictionary(uniqueKeysWithValues: items.map { ($0.atPath, $0.toPath) })
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.with(completionHandler: asyncHandler(continuation)) { client in
+                    try self.withTransferClient(client) { client in
+                        try self.runBatch(items.map(\.atPath), progress: progress, token: token) { path in
+                            try self.recursiveCopyIterator(
+                                client: client, fromPath: path,
+                                toPath: destinations[path].unwrap(),
+                                recursive: recursive, progress: nil, token: token,
+                                handle: self.copyFile(client:fromPath:toPath:progress:)
+                            )
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    /// Shared batch driver: runs `operation` per item, collecting failures and
+    /// honoring progress/cancellation between items.
+    private func runBatch(
+        _ paths: [String], progress: BatchProgressHandler, token: SMB2CancellationToken,
+        operation: (_ path: String) throws -> Void
+    ) throws -> [SMB2BatchFailure] {
+        var failures = [SMB2BatchFailure]()
+        for (index, path) in paths.enumerated() {
+            try token.checkCancellation()
+            do {
+                try operation(path)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failures.append(SMB2BatchFailure(path: path, error: error))
+            }
+            if progress?(index + 1, paths.count, path) == false {
+                break
+            }
+        }
+        return failures
     }
 
     /**
@@ -2350,4 +2551,13 @@ extension SMB2Manager {
 
         try file.fsync()
     }
+}
+
+/// A single failed item from a batch operation; the batch itself continues
+/// past failures and reports them collectively.
+public struct SMB2BatchFailure: @unchecked Sendable {
+    /// Source path of the item that failed.
+    public let path: String
+    /// The error thrown while processing this item.
+    public let error: any Error
 }

@@ -70,7 +70,7 @@ extension FileDescriptor.OpenOptions {
 }
 
 final class SMB2FileHandle: @unchecked Sendable {
-    private var client: SMB2Client
+    let client: SMB2Client
     private var handle: smb2fh?
 
     convenience init(forReadingAtPath path: String, on client: SMB2Client) throws {
