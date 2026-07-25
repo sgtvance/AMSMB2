@@ -599,6 +599,43 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     }
 
     /**
+     Checks whether any item (file, directory or symlink) exists at the given path.
+
+     - Throws: connection-level errors are rethrown; only a server "not found"
+       response returns `false`, so a dropped connection can't read as "missing".
+     */
+    open func itemExists(atPath path: String) async throws -> Bool {
+        try await itemType(atPath: path) != nil
+    }
+
+    /// Checks whether a directory exists at the given path; see ``itemExists(atPath:)``.
+    open func directoryExists(atPath path: String) async throws -> Bool {
+        try await itemType(atPath: path) == .directory
+    }
+
+    /**
+     Returns the resource type of the item at the given path, or `nil` when no
+     item exists there. Connection-level errors are rethrown.
+     */
+    open func itemType(atPath path: String) async throws -> URLFileResourceType? {
+        do {
+            let attributes = try await attributesOfItem(atPath: path)
+            return attributes[.fileResourceTypeKey] as? URLFileResourceType ?? .unknown
+        } catch let error as POSIXError where Self.isNotFound(error.code) {
+            return nil
+        }
+    }
+
+    private static func isNotFound(_ code: POSIXError.Code) -> Bool {
+        switch code {
+        case .ENOENT, .ENOTDIR:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /**
      Returns a dictionary that describes the attributes of the mounted file system on which a given path resides.
 
      - Parameters:
