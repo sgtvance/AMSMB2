@@ -65,7 +65,7 @@ extension OutputStream {
 }
 
 extension AsyncThrowingStream where Element == Data, Failure == any Error {
-    init(url: URL, chunkSize: Int = 1_048_576) {
+    init(url: URL, offset: UInt64 = 0, chunkSize: Int = 1_048_576) {
         self.init { continuation in
             // Read in a task so constructing the stream doesn't synchronously
             // read (and buffer) the entire file on the calling thread.
@@ -74,6 +74,13 @@ extension AsyncThrowingStream where Element == Data, Failure == any Error {
                     let fileHandle = try FileHandle(forReadingFrom: url)
                     defer {
                         try? fileHandle.close()
+                    }
+                    if offset > 0 {
+                        if #available(macOS 10.15.4, iOS 13.4, watchOS 6.2, tvOS 13.4, *) {
+                            try fileHandle.seek(toOffset: offset)
+                        } else {
+                            fileHandle.seek(toFileOffset: offset)
+                        }
                     }
 
                     while !Task.isCancelled {

@@ -52,6 +52,61 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         }
     }
 
+    private var _useDedicatedTransferConnections = false
+    private var _autoReconnect = false
+    private var _lastConnection: (share: String, encrypted: Bool)?
+
+    /// When `true`, transfer operations (upload, download, contents, stream
+    /// write and server-side copy) each run on their own connection to the
+    /// share, so concurrent transfers move data in parallel instead of
+    /// interleaving chunks on the shared connection. Each transfer pays one
+    /// connection setup. Default is `false`.
+    open var useDedicatedTransferConnections: Bool {
+        get {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            return _useDedicatedTransferConnections
+        }
+        set {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            _useDedicatedTransferConnections = newValue
+        }
+    }
+
+    /// When `true`, a dropped connection is re-established transparently on
+    /// the next operation (using the share name from the last successful
+    /// `connectShare`), and read-only operations that fail with a
+    /// connection-loss error are retried once after reconnecting. Operations
+    /// with side effects (writes, moves, deletes) are never retried
+    /// automatically, because the original request may have executed before
+    /// the connection died. Default is `false`.
+    open var autoReconnect: Bool {
+        get {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            return _autoReconnect
+        }
+        set {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            _autoReconnect = newValue
+        }
+    }
+
+    fileprivate var lastConnection: (share: String, encrypted: Bool)? {
+        get {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            return _lastConnection
+        }
+        set {
+            clientLock.lock()
+            defer { clientLock.unlock() }
+            _lastConnection = newValue
+        }
+    }
+
     /// SMB2 Share URL.
     public let url: URL
 
@@ -276,6 +331,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             } catch {
                 self.client = try self.connect(shareName: name, encrypted: encrypted)
             }
+            self.lastConnection = (name, encrypted)
         }
     }
 
@@ -433,10 +489,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func contentsOfDirectory(
         atPath path: String, recursive: Bool = false,
+        cancellationToken: SMB2CancellationToken? = nil,
         completionHandler: @Sendable @escaping (_ result: Result<[[URLResourceKey: any Sendable]], any Error>) -> Void
     ) {
-        with(completionHandler: completionHandler) { client in
-            try self.listDirectory(client: client, path: path, recursive: recursive)
+        with(idempotent: true, completionHandler: completionHandler) { client in
+            try self.listDirectory(
+                client: client, path: path, recursive: recursive, token: cancellationToken
+            )
         }
     }
 
@@ -451,10 +510,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func contentsOfDirectory(atPath path: String, recursive: Bool = false) async throws
         -> [[URLResourceKey: Any]]
     {
-        try await withCheckedThrowingContinuation { continuation in
-            contentsOfDirectory(
-                atPath: path, recursive: recursive, completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                contentsOfDirectory(
+                    atPath: path, recursive: recursive, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -514,7 +579,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         atPath path: String,
         completionHandler: @Sendable @escaping (_ result: Result<[URLResourceKey: any Sendable], any Error>) -> Void
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(idempotent: true, completionHandler: completionHandler) { client in
             let stat: smb2_stat_64
             do {
                 stat = try client.stat(path)
@@ -789,7 +854,11 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
        - atPath: path of file or directory to be removed.
        - completionHandler: closure will be run after operation is completed.
      */
-    open func removeItem(atPath path: String, completionHandler: SimpleCompletionHandler) {
+    open func removeItem(
+        atPath path: String,
+        cancellationToken: SMB2CancellationToken? = nil,
+        completionHandler: SimpleCompletionHandler
+    ) {
         with(completionHandler: completionHandler) { client in
             let stat: smb2_stat_64
             do {
@@ -802,7 +871,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             }
             switch stat.resourceType {
             case .directory:
-                try self.removeDirectory(client: client, path: path, recursive: true)
+                try self.removeDirectory(
+                    client: client, path: path, recursive: true, token: cancellationToken
+                )
             case .file, .link:
                 try client.unlink(path, type: stat.resourceType)
             default:
@@ -818,8 +889,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
        - atPath: path of file or directory to be removed.
      */
     open func removeItem(atPath path: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            removeItem(atPath: path, completionHandler: asyncHandler(continuation))
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                removeItem(
+                    atPath: path, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -909,17 +988,23 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func contents<R: RangeExpression>(
         atPath path: String, range: R? = Range<UInt64>?.none,
         progress: ReadProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
         completionHandler: @Sendable @escaping (_ result: Result<Data, any Error>) -> Void
     ) where R.Bound: FixedWidthInteger {
         let range = range?.int64Range ?? 0..<Int64.max
-        with(completionHandler: completionHandler) { client in
+        with(idempotent: true, completionHandler: completionHandler) { client in
             guard !range.isEmpty else {
                 return Data()
             }
 
             // Accumulate directly instead of going through a memory stream,
             // which cost one full copy per chunk plus one for the final data.
-            return try self.readData(client: client, path: path, range: range, progress: progress)
+            return try self.withTransferClient(client) { client in
+                try self.readData(
+                    client: client, path: path, range: range, progress: progress,
+                    token: cancellationToken
+                )
+            }
         }
     }
 
@@ -943,11 +1028,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func contents<R: RangeExpression>(
         atPath path: String, range: R? = Range<UInt64>?.none, progress: ReadProgressHandler = nil
     ) async throws -> Data where R.Bound: FixedWidthInteger {
-        try await withCheckedThrowingContinuation { continuation in
-            contents(
-                atPath: path, range: range, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                contents(
+                    atPath: path, range: range, progress: progress, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -1020,29 +1110,31 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         let range = range?.int64Range ?? 0..<Int64.max
         let (result, continuation) = AsyncThrowingStream<Data, any Error>.makeStream(bufferingPolicy: .unbounded)
         
-        queue { [client] in
-            var offset = range.lowerBound
+        queue {
             do {
-                let client = try client.unwrap()
-                let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
-                try file.seek(offset: range.lowerBound, from: .start)
-                while offset < range.upperBound {
-                    // Read optimal read size, or less if less is remaining.
-                    let remainingLength = range.upperBound - offset
-                    let optimizedReadSize = file.optimizedReadSize
-                    let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
-                    let data = try file.read(length: length)
-                    if data.isEmpty {
-                        break
+                let shared = try self.acquireClient()
+                try self.withTransferClient(shared) { client in
+                    var offset = range.lowerBound
+                    let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
+                    try file.seek(offset: range.lowerBound, from: .start)
+                    while offset < range.upperBound {
+                        // Read optimal read size, or less if less is remaining.
+                        let remainingLength = range.upperBound - offset
+                        let optimizedReadSize = file.optimizedReadSize
+                        let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
+                        let data = try file.read(length: length)
+                        if data.isEmpty {
+                            break
+                        }
+                        let remaining = range.upperBound - offset
+                        let chunk = Int64(data.count) > remaining ? Data(data.prefix(Int(remaining))) : data
+                        // Stop reading from the server when the consumer cancelled
+                        // or abandoned the stream.
+                        if case .terminated = continuation.yield(chunk) {
+                            break
+                        }
+                        offset += Int64(data.count)
                     }
-                    let remaining = range.upperBound - offset
-                    let chunk = Int64(data.count) > remaining ? Data(data.prefix(Int(remaining))) : data
-                    // Stop reading from the server when the consumer cancelled
-                    // or abandoned the stream.
-                    if case .terminated = continuation.yield(chunk) {
-                        break
-                    }
-                    offset += Int64(data.count)
                 }
                 continuation.finish()
             } catch {
@@ -1067,13 +1159,14 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func write<DataType: DataProtocol>(
         data: DataType, toPath path: String, progress: WriteProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
         completionHandler: SimpleCompletionHandler
     ) {
         let data = Data(data)
         with(completionHandler: completionHandler) { client in
             try self.write(
                 client: client, from: InputStream(data: data), toPath: path,
-                progress: progress
+                progress: progress, token: cancellationToken
             )
         }
     }
@@ -1094,11 +1187,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         data: DataType, toPath path: String, progress: WriteProgressHandler
     ) async throws {
         let data = Data(data)
-        try await withCheckedThrowingContinuation { continuation in
-            write(
-                data: data, toPath: path, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                write(
+                    data: data, toPath: path, progress: progress, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
     
@@ -1179,13 +1277,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func write<S>(
         stream: S, toPath path: String,
         chunkSize: Int = 0, progress: WriteProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
         completionHandler: SimpleCompletionHandler
     ) where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
         with(completionHandler: completionHandler) { client in
-            try self.write(
-                client: client, from: AsyncInputStream(stream: stream), toPath: path, chunkSize: chunkSize,
-                progress: progress
-            )
+            try self.withTransferClient(client) { client in
+                try self.write(
+                    client: client, from: AsyncInputStream(stream: stream), toPath: path,
+                    chunkSize: chunkSize, progress: progress, token: cancellationToken
+                )
+            }
         }
     }
 
@@ -1207,11 +1308,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func write<S>(
         stream: S, toPath path: String, progress: WriteProgressHandler
     ) async throws where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
-        try await withCheckedThrowingContinuation { continuation in
-            write(
-                stream: stream, toPath: path, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                write(
+                    stream: stream, toPath: path, progress: progress, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -1260,14 +1366,18 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func copyItem(
         atPath path: String, toPath: String, recursive: Bool,
-        progress: ReadProgressHandler, completionHandler: SimpleCompletionHandler
+        progress: ReadProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
+        completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            try self.recursiveCopyIterator(
-                client: client, fromPath: path, toPath: toPath, recursive: recursive,
-                progress: progress,
-                handle: self.copyFile(client:fromPath:toPath:progress:)
-            )
+            try self.withTransferClient(client) { client in
+                try self.recursiveCopyIterator(
+                    client: client, fromPath: path, toPath: toPath, recursive: recursive,
+                    progress: progress, token: cancellationToken,
+                    handle: self.copyFile(client:fromPath:toPath:progress:)
+                )
+            }
         }
     }
 
@@ -1285,11 +1395,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func copyItem(
         atPath path: String, toPath: String, recursive: Bool, progress: ReadProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            copyItem(
-                atPath: path, toPath: toPath, recursive: recursive, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                copyItem(
+                    atPath: path, toPath: toPath, recursive: recursive, progress: progress,
+                    cancellationToken: token, completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -1307,6 +1422,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func uploadItem(
         at url: URL, toPath: String, progress: WriteProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
@@ -1320,7 +1436,119 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 )
             }
 
-            try self.write(client: client, from: stream, toPath: toPath, progress: progress)
+            try self.withTransferClient(client) { client in
+                try self.write(
+                    client: client, from: stream, toPath: toPath, progress: progress,
+                    token: cancellationToken
+                )
+            }
+        }
+    }
+
+    /**
+     Uploads local file contents to a new location, continuing a previously
+     interrupted upload when possible. With reporting progress on about every 1MiB.
+
+     When `resuming` is `true` and the remote file already exists, uploading
+     continues from the remote file's current size instead of starting over;
+     the final sizes are verified to match when the upload completes. Progress
+     reports include the already-uploaded bytes.
+
+     - Note: given url must be local file url otherwise it will throw error.
+
+     - Parameters:
+       - at: url of a local file to be uploaded from.
+       - toPath: path of new file to be uploaded to.
+       - resuming: continues from the remote file's current size when `true`.
+       - progress: reports progress of written bytes count so far, including bytes uploaded before resuming.
+           User must return `true` if they want to continuing or `false` to abort copying.
+       - completionHandler: closure will be run after uploading is completed.
+     */
+    open func uploadItem(
+        at url: URL, toPath path: String, resuming: Bool, progress: WriteProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
+        completionHandler: SimpleCompletionHandler
+    ) {
+        with(completionHandler: completionHandler) { client in
+            guard try url.checkResourceIsReachable(), url.isFileURL else {
+                throw POSIXError(.ioError, description: "Given URL is not a local file.")
+            }
+            let localSize = try Int64(
+                (FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)
+                    .unwrap().int64Value
+            )
+
+            let offset: Int64 = {
+                guard resuming, let remote = try? client.stat(path) else { return 0 }
+                return min(Int64(remote.smb2_size), localSize)
+            }()
+            if offset == localSize, localSize > 0 {
+                // Remote already has all local bytes; nothing to transfer.
+                return
+            }
+
+            try self.withTransferClient(client) { client in
+                if offset > 0 {
+                    let stream = AsyncInputStream(
+                        stream: AsyncThrowingStream(url: url, offset: UInt64(offset))
+                    )
+                    try self.write(
+                        client: client, from: stream, toPath: path, offset: offset,
+                        progress: { written in progress?(offset + written) ?? true },
+                        token: cancellationToken
+                    )
+                } else {
+                    guard let stream = InputStream(url: url) else {
+                        throw POSIXError(.ioError, description: "Could not create Stream from given URL.")
+                    }
+                    try self.write(
+                        client: client, from: stream, toPath: path, progress: progress,
+                        token: cancellationToken
+                    )
+                }
+            }
+
+            let remoteFinal = try Int64(client.stat(path).smb2_size)
+            guard remoteFinal == localSize else {
+                throw POSIXError(
+                    .ioError,
+                    description: "Uploaded size (\(remoteFinal)) does not match local file size (\(localSize))."
+                )
+            }
+        }
+    }
+
+    /**
+     Uploads local file contents to a new location, continuing a previously
+     interrupted upload when possible. With reporting progress on about every 1MiB.
+
+     When `resuming` is `true` and the remote file already exists, uploading
+     continues from the remote file's current size instead of starting over;
+     the final sizes are verified to match when the upload completes. Progress
+     reports include the already-uploaded bytes.
+
+     - Note: given url must be local file url otherwise it will throw error.
+
+     - Parameters:
+       - at: url of a local file to be uploaded from.
+       - toPath: path of new file to be uploaded to.
+       - resuming: continues from the remote file's current size when `true`.
+       - progress: reports progress of written bytes count so far, including bytes uploaded before resuming.
+           User must return `true` if they want to continuing or `false` to abort copying.
+     */
+    open func uploadItem(
+        at url: URL, toPath path: String, resuming: Bool, progress: WriteProgressHandler
+    ) async throws {
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                uploadItem(
+                    at: url, toPath: path, resuming: resuming, progress: progress,
+                    cancellationToken: token, completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -1338,11 +1566,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func uploadItem(
         at url: URL, toPath: String, progress: WriteProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            uploadItem(
-                at: url, toPath: toPath, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                uploadItem(
+                    at: url, toPath: toPath, progress: progress, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -1362,6 +1595,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func downloadItem(
         atPath path: String, to url: URL, progress: ReadProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
@@ -1372,7 +1606,113 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     "Could not create Stream from given URL, or given URL is not a local file."
                 )
             }
-            try self.read(client: client, path: path, to: stream, progress: progress)
+            try self.withTransferClient(client) { client in
+                try self.read(
+                    client: client, path: path, to: stream, progress: progress,
+                    token: cancellationToken
+                )
+            }
+        }
+    }
+
+    /**
+     Downloads file contents to a local url, continuing a previously
+     interrupted download when possible. With reporting progress on about every 1MiB.
+
+     When `resuming` is `true` and a partial file already exists at `url`,
+     downloading continues from its current size instead of starting over; if
+     the local file is larger than the remote file, the download restarts from
+     scratch. The final local size is verified against the remote size.
+     Progress reports include the already-downloaded bytes.
+
+     - Note: given url must be local file url otherwise it will throw error.
+
+     - Parameters:
+       - atPath: path of file to be downloaded from.
+       - at: url of a local file to be written to.
+       - resuming: continues from the local partial file's size when `true`.
+       - progress: reports progress of written bytes count so far and expected length of contents,
+           including bytes downloaded before resuming.
+           User must return `true` if they want to continuing or `false` to abort copying.
+       - completionHandler: closure will be run after downloading is completed.
+     */
+    open func downloadItem(
+        atPath path: String, to url: URL, resuming: Bool, progress: ReadProgressHandler,
+        cancellationToken: SMB2CancellationToken? = nil,
+        completionHandler: SimpleCompletionHandler
+    ) {
+        with(completionHandler: completionHandler) { client in
+            guard url.isFileURL else {
+                throw POSIXError(.ioError, description: "Given URL is not a local file.")
+            }
+            let remoteSize = try Int64(client.stat(path).smb2_size)
+
+            let localSize: Int64? = resuming
+                ? (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+                : nil
+            if let localSize, localSize == remoteSize {
+                // Already fully downloaded.
+                return
+            }
+            // A local file larger than the remote means the remote changed;
+            // restart from scratch (append: false truncates).
+            let base: Int64 = if let localSize, localSize < remoteSize { localSize } else { 0 }
+
+            guard let stream = OutputStream(url: url, append: base > 0) else {
+                throw POSIXError(.ioError, description: "Could not create Stream from given URL.")
+            }
+            try self.withTransferClient(client) { client in
+                try self.read(
+                    client: client, path: path, range: base..<Int64.max, to: stream,
+                    progress: { sent, total in progress?(base + sent, base + total) ?? true },
+                    token: cancellationToken
+                )
+            }
+
+            let finalSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
+                .int64Value ?? -1
+            guard finalSize == remoteSize else {
+                throw POSIXError(
+                    .ioError,
+                    description: "Downloaded size (\(finalSize)) does not match remote file size (\(remoteSize))."
+                )
+            }
+        }
+    }
+
+    /**
+     Downloads file contents to a local url, continuing a previously
+     interrupted download when possible. With reporting progress on about every 1MiB.
+
+     When `resuming` is `true` and a partial file already exists at `url`,
+     downloading continues from its current size instead of starting over; if
+     the local file is larger than the remote file, the download restarts from
+     scratch. The final local size is verified against the remote size.
+     Progress reports include the already-downloaded bytes.
+
+     - Note: given url must be local file url otherwise it will throw error.
+
+     - Parameters:
+       - atPath: path of file to be downloaded from.
+       - at: url of a local file to be written to.
+       - resuming: continues from the local partial file's size when `true`.
+       - progress: reports progress of written bytes count so far and expected length of contents,
+           including bytes downloaded before resuming.
+           User must return `true` if they want to continuing or `false` to abort copying.
+     */
+    open func downloadItem(
+        atPath path: String, to url: URL, resuming: Bool, progress: ReadProgressHandler
+    ) async throws {
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                downloadItem(
+                    atPath: path, to: url, resuming: resuming, progress: progress,
+                    cancellationToken: token, completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
 
@@ -1392,11 +1732,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func downloadItem(
         atPath path: String, to url: URL, progress: ReadProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            downloadItem(
-                atPath: path, to: url, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        let token = SMB2CancellationToken()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                downloadItem(
+                    atPath: path, to: url, progress: progress, cancellationToken: token,
+                    completionHandler: asyncHandler(continuation)
+                )
+            }
+        } onCancel: {
+            token.cancel()
         }
     }
     
@@ -1444,6 +1789,90 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         try await withCheckedThrowingContinuation { continuation in
             monitorItem(atPath: path, for: filter, completionHandler: asyncHandler(continuation))
         }
+    }
+
+    /// Continuously monitors a file/folder and yields batches of changes as
+    /// they occur, until the consuming task is cancelled or the stream is
+    /// discarded.
+    ///
+    /// The monitor runs on its own connection and outside the operation
+    /// queue, so it never blocks or occupies a slot needed by transfers.
+    /// Ending iteration (or cancelling the task) tears the monitor down;
+    /// because a pending CHANGE_NOTIFY only completes on a change or its
+    /// timeout, teardown can lag by up to the monitor's re-arm interval
+    /// (at most 30 seconds).
+    ///
+    /// - Parameters:
+    ///   - path: Path of file or folder to be monitored for changes.
+    ///   - filter: Change types that will be monitored.
+    /// - Returns: An async stream of change batches.
+    open func monitorItems(
+        atPath path: String, for filter: SMB2FileChangeType
+    ) -> AsyncThrowingStream<[SMB2FileChangeInfo], any Error> {
+        let (stream, continuation) = AsyncThrowingStream<[SMB2FileChangeInfo], any Error>
+            .makeStream(bufferingPolicy: .unbounded)
+        let token = SMB2CancellationToken()
+        let worker = DispatchQueue(label: "smb2_monitor\(url.host.map { "_" + $0 } ?? "")")
+        worker.async { [weak self] in
+            do {
+                guard let self else {
+                    throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
+                }
+                let shared = try self.acquireClient()
+                let share = try shared.share.unwrap()
+                let encrypted = shared.seal
+                // Re-arm at most every 30s so ending the stream doesn't hang
+                // on a notify that would otherwise wait for the full timeout.
+                let interval = self._timeout > 0 ? min(self._timeout, 30) : 30
+                var monitorClient = try self.connect(shareName: share, encrypted: encrypted)
+                defer { try? monitorClient.disconnect() }
+                monitorClient.timeout = interval
+
+                var options: FileDescriptor.OpenOptions = .sync
+                switch try monitorClient.stat(path).resourceType {
+                case .directory:
+                    options.insert(.directory)
+                case .link:
+                    options.insert(.symlink)
+                default:
+                    break
+                }
+
+                // Each timed-out notify leaves one pending request on the
+                // connection until a change flushes them; recycle the
+                // connection periodically so quiet folders don't accumulate
+                // pending requests indefinitely.
+                var quietCycles = 0
+                while !token.isCancelled {
+                    if quietCycles >= 10 {
+                        try? monitorClient.disconnect()
+                        monitorClient = try self.connect(shareName: share, encrypted: encrypted)
+                        monitorClient.timeout = interval
+                        quietCycles = 0
+                    }
+                    let file = try SMB2FileHandle(path: path, .readOnly, options: options, on: monitorClient)
+                    do {
+                        let changes = try file.changeNotify(for: filter)
+                        quietCycles = 0
+                        guard !token.isCancelled else { break }
+                        if case .terminated = continuation.yield(changes) {
+                            break
+                        }
+                    } catch let error as POSIXError where error.code == .ETIMEDOUT {
+                        // No changes in this window; re-arm.
+                        quietCycles += 1
+                        continue
+                    }
+                }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        continuation.onTermination = { _ in
+            token.cancel()
+        }
+        return stream
     }
 }
 
@@ -1507,12 +1936,13 @@ extension SMB2Manager {
     }
 
     private func with(
+        idempotent: Bool = false,
         completionHandler: SimpleCompletionHandler,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> Void
     ) {
         queue {
             do {
-                try handler(self.client.unwrap())
+                try self.performWithReconnect(idempotent: idempotent, handler)
                 completionHandler?(nil)
             } catch {
                 completionHandler?(error)
@@ -1521,16 +1951,82 @@ extension SMB2Manager {
     }
 
     private func with<T>(
+        idempotent: Bool = false,
         completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
         queue {
             completionHandler(
                 .init(catching: { () -> T in
-                    try handler(self.client.unwrap())
+                    try self.performWithReconnect(idempotent: idempotent, handler)
                 })
             )
         }
+    }
+
+    /// Runs `body` with a usable client, transparently reconnecting first if
+    /// `autoReconnect` is enabled and the connection is gone. Idempotent
+    /// (read-only) operations are additionally retried once when they fail
+    /// with a connection-loss error.
+    private func performWithReconnect<T>(
+        idempotent: Bool, _ body: (_ client: SMB2Client) throws -> T
+    ) throws -> T {
+        let client = try acquireClient()
+        do {
+            return try body(client)
+        } catch let error as POSIXError
+            where idempotent && autoReconnect && Self.isConnectionLoss(error.code)
+        {
+            return try body(reconnectIfNeeded())
+        }
+    }
+
+    fileprivate func acquireClient() throws -> SMB2Client {
+        if let client = client, client.isActive {
+            return client
+        }
+        guard autoReconnect else {
+            return try client.unwrap()
+        }
+        return try reconnectIfNeeded()
+    }
+
+    private func reconnectIfNeeded() throws -> SMB2Client {
+        connectLock.lock()
+        defer { connectLock.unlock() }
+        if let client = client, client.isActive {
+            return client
+        }
+        guard let last = lastConnection else {
+            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
+        }
+        let fresh = try connect(shareName: last.share, encrypted: last.encrypted)
+        self.client = fresh
+        return fresh
+    }
+
+    private static func isConnectionLoss(_ code: POSIXError.Code) -> Bool {
+        switch code {
+        case .ENOTCONN, .ECONNRESET, .ECONNABORTED, .EPIPE, .ENETDOWN, .ENETRESET, .EBADF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Runs `body` against a dedicated connection to the same share when
+    /// `useDedicatedTransferConnections` is enabled, so long transfers don't
+    /// contend with other operations on the shared connection.
+    fileprivate func withTransferClient<T>(
+        _ shared: SMB2Client, _ body: (_ client: SMB2Client) throws -> T
+    ) throws -> T {
+        guard useDedicatedTransferConnections else {
+            return try body(shared)
+        }
+        let share = try shared.share.unwrap()
+        let dedicated = try connect(shareName: share, encrypted: shared.seal)
+        defer { try? dedicated.disconnect() }
+        return try body(dedicated)
     }
 
     private func with<T>(
@@ -1552,9 +2048,13 @@ extension SMB2Manager {
 }
 
 extension SMB2Manager {
-    private func listDirectory(client: SMB2Client, path: String, recursive: Bool) throws
+    private func listDirectory(
+        client: SMB2Client, path: String, recursive: Bool,
+        token: SMB2CancellationToken? = nil
+    ) throws
         -> [[URLResourceKey: any Sendable]]
     {
+        try token?.checkCancellation()
         var contents = [[URLResourceKey: any Sendable]]()
         let dir = try SMB2Directory(path.trimmedPath, on: client)
         for ent in dir {
@@ -1573,7 +2073,7 @@ extension SMB2Manager {
             for subDir in subDirectories {
                 try contents.append(
                     contentsOf: listDirectory(
-                        client: client, path: subDir.path.unwrap(), recursive: true
+                        client: client, path: subDir.path.unwrap(), recursive: true, token: token
                     )
                 )
             }
@@ -1585,6 +2085,7 @@ extension SMB2Manager {
     private func recursiveCopyIterator(
         client: SMB2Client, fromPath path: String, toPath: String, recursive: Bool,
         progress: ReadProgressHandler,
+        token: SMB2CancellationToken? = nil,
         handle: (
             _ client: SMB2Client, _ path: String, _ toPath: String,
             _ progress: CopyProgressHandler
@@ -1594,12 +2095,13 @@ extension SMB2Manager {
         if stat.isDirectory {
             try client.mkdir(toPath)
 
-            let list = try listDirectory(client: client, path: path, recursive: recursive)
+            let list = try listDirectory(client: client, path: path, recursive: recursive, token: token)
                 .sortedByPath(.orderedAscending)
             let overallSize = list.overallSize
 
             var totalCopied: Int64 = 0
             for item in list {
+                try token?.checkCancellation()
                 let itemPath = try item.path.unwrap()
                 // Compare trimmed against trimmed, or the anchored match fails
                 // for source paths with a leading path separator.
@@ -1613,6 +2115,7 @@ extension SMB2Manager {
                     let bytes = try handle(
                         client, itemPath, destPath
                     ) { [totalCopied] bytes, soFar, _ -> Int64? in
+                        guard token?.isCancelled != true else { return nil }
                         if let progress {
                             // soFar is the cumulative offset within the current
                             // file; bytes is only the last chunk's length.
@@ -1624,6 +2127,7 @@ extension SMB2Manager {
                     if let bytes {
                         totalCopied += bytes
                     } else {
+                        try token?.checkCancellation()
                         break
                     }
                 }
@@ -1632,12 +2136,14 @@ extension SMB2Manager {
             _ = try handle(
                 client, path, toPath
             ) { bytes, soFar, total -> Int64? in
+                guard token?.isCancelled != true else { return nil }
                 if let progress {
                     return progress(soFar, total) ? bytes : nil
                 } else {
                     return bytes
                 }
             }
+            try token?.checkCancellation()
         }
     }
 
@@ -1709,17 +2215,21 @@ extension SMB2Manager {
         return shouldContinue ? Int64(written) : nil
     }
 
-    private func removeDirectory(client: SMB2Client, path: String, recursive: Bool) throws {
+    private func removeDirectory(
+        client: SMB2Client, path: String, recursive: Bool,
+        token: SMB2CancellationToken? = nil
+    ) throws {
         if recursive {
             // To delete directory recursively, first we list directory contents recursively,
             // Then sort path descending which will put child files before containing directory,
             // Then we will unlink/rmdir every entry.
             //
             // This block will only delete children of directory, the path itself will removed after if block.
-            let list = try listDirectory(client: client, path: path, recursive: true)
+            let list = try listDirectory(client: client, path: path, recursive: true, token: token)
                 .sortedByPath(.orderedDescending)
 
             for item in list {
+                try token?.checkCancellation()
                 let itemPath = try item.path.unwrap()
                 if item.isDirectory {
                     try client.rmdir(itemPath)
@@ -1733,7 +2243,8 @@ extension SMB2Manager {
     }
 
     private func readData(
-        client: SMB2Client, path: String, range: Range<Int64>, progress: ReadProgressHandler
+        client: SMB2Client, path: String, range: Range<Int64>, progress: ReadProgressHandler,
+        token: SMB2CancellationToken? = nil
     ) throws -> Data {
         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
         let filesize = try Int64(file.fstat().smb2_size)
@@ -1744,6 +2255,7 @@ extension SMB2Manager {
         try file.seek(offset: range.lowerBound, from: .start)
         var shouldContinue = true
         while shouldContinue {
+            try token?.checkCancellation()
             let prefCount = Int(min(Int64(file.optimizedReadSize), size - Int64(collected.count)))
             guard prefCount > 0 else {
                 break
@@ -1761,7 +2273,8 @@ extension SMB2Manager {
 
     private func read(
         client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
-        to stream: OutputStream, progress: ReadProgressHandler
+        to stream: OutputStream, progress: ReadProgressHandler,
+        token: SMB2CancellationToken? = nil
     ) throws {
         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
         let filesize = try Int64(file.fstat().smb2_size)
@@ -1773,6 +2286,7 @@ extension SMB2Manager {
             var sent: Int64 = 0
             try file.seek(offset: range.lowerBound, from: .start)
             while shouldContinue {
+                try token?.checkCancellation()
                 let prefCount = Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
                 guard prefCount > 0 else {
                     break
@@ -1796,7 +2310,8 @@ extension SMB2Manager {
 
     private func write(
         client: SMB2Client, from stream: InputStream, toPath: String,
-        offset: Int64? = nil, chunkSize: Int = 0, progress: WriteProgressHandler
+        offset: Int64? = nil, chunkSize: Int = 0, progress: WriteProgressHandler,
+        token: SMB2CancellationToken? = nil
     ) throws {
         let file: SMB2FileHandle
         if let offset {
@@ -1814,6 +2329,7 @@ extension SMB2Manager {
 
         try stream.withOpenStream {
             while true {
+                try token?.checkCancellation()
                 let segment = try stream.readData(maxLength: chunkSize)
                 if segment.isEmpty {
                     break
