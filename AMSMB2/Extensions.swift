@@ -199,8 +199,10 @@ extension Date {
 
 extension timespec {
     init(_ date: Date) {
+        // Rounded down, so that the fraction isn't negative before 1970.
         let interval = date.timeIntervalSince1970
-        self.init(tv_sec: .init(interval), tv_nsec: Int(interval.truncatingRemainder(dividingBy: 1) * Double(NSEC_PER_SEC)))
+        let seconds = interval.rounded(.down)
+        self.init(tv_sec: .init(seconds), tv_nsec: Int((interval - seconds) * Double(NSEC_PER_SEC)))
     }
 }
 

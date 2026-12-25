@@ -749,23 +749,23 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             switch attribute.key {
             case .creationDateKey:
                 attributes.creationDate.map(timespec.init).map {
-                    stat.smb2_btime = .init($0.tv_sec)
-                    stat.smb2_btime_nsec = .init($0.tv_nsec)
+                    stat.smb2_btime = .init(truncatingIfNeeded: $0.tv_sec)
+                    stat.smb2_btime_nsec = .init(truncatingIfNeeded: $0.tv_nsec)
                 }
             case .contentAccessDateKey:
                 attributes.contentAccessDate.map(timespec.init).map {
-                    stat.smb2_atime = .init($0.tv_sec)
-                    stat.smb2_atime_nsec = .init($0.tv_nsec)
+                    stat.smb2_atime = .init(truncatingIfNeeded: $0.tv_sec)
+                    stat.smb2_atime_nsec = .init(truncatingIfNeeded: $0.tv_nsec)
                 }
             case .contentModificationDateKey:
                 attributes.contentModificationDate.map(timespec.init).map {
-                    stat.smb2_mtime = .init($0.tv_sec)
-                    stat.smb2_mtime_nsec = .init($0.tv_nsec)
+                    stat.smb2_mtime = .init(truncatingIfNeeded: $0.tv_sec)
+                    stat.smb2_mtime_nsec = .init(truncatingIfNeeded: $0.tv_nsec)
                 }
             case .attributeModificationDateKey:
                 attributes.attributeModificationDate.map(timespec.init).map {
-                    stat.smb2_ctime = .init($0.tv_sec)
-                    stat.smb2_ctime_nsec = .init($0.tv_nsec)
+                    stat.smb2_ctime = .init(truncatingIfNeeded: $0.tv_sec)
+                    stat.smb2_ctime_nsec = .init(truncatingIfNeeded: $0.tv_nsec)
                 }
             case .isUserImmutableKey:
                 guard let value = attribute.value as? Bool else { break }

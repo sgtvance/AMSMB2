@@ -242,19 +242,19 @@ final class SMB2FileHandle: @unchecked Sendable {
         // The `*_raw` members are only filled in on replies, never sent.
         var bfi = smb2_file_basic_info()
         bfi.creation_time = smb2_timeval(
-            tv_sec: .init(stat.smb2_btime),
+            tv_sec: .init(truncatingIfNeeded: stat.smb2_btime),
             tv_usec: .init(stat.smb2_btime_nsec / 1000)
         )
         bfi.last_access_time = smb2_timeval(
-            tv_sec: .init(stat.smb2_atime),
+            tv_sec: .init(truncatingIfNeeded: stat.smb2_atime),
             tv_usec: .init(stat.smb2_atime_nsec / 1000)
         )
         bfi.last_write_time = smb2_timeval(
-            tv_sec: .init(stat.smb2_mtime),
+            tv_sec: .init(truncatingIfNeeded: stat.smb2_mtime),
             tv_usec: .init(stat.smb2_mtime_nsec / 1000)
         )
         bfi.change_time = smb2_timeval(
-            tv_sec: .init(stat.smb2_ctime),
+            tv_sec: .init(truncatingIfNeeded: stat.smb2_ctime),
             tv_usec: .init(stat.smb2_ctime_nsec / 1000)
         )
         bfi.file_attributes = attributes.rawValue
@@ -893,6 +893,17 @@ extension smb2_stat_64 {
         resourceType == .directory
     }
 
+    /// The fields are unsigned, but libsmb2 stores the seconds of a date before
+    /// 1970 as a negative number. Converting that with `Int(_:)` traps, so one
+    /// such file made its whole folder impossible to list.
+    ///
+    /// Returns `nil` for a date the server left empty (January 1, 1601).
+    static func date(_ seconds: UInt64, _ nanoseconds: UInt64) -> Date? {
+        let seconds = Int(truncatingIfNeeded: seconds)
+        guard seconds != -11_644_473_600 || nanoseconds != 0 else { return nil }
+        return Date(timespec(tv_sec: seconds, tv_nsec: Int(truncatingIfNeeded: nanoseconds)))
+    }
+
     func populateResourceValue(_ dic: inout [URLResourceKey: any Sendable]) {
         dic.reserveCapacity(11 + dic.count)
         dic[.fileSizeKey] = NSNumber(value: smb2_size)
@@ -903,18 +914,10 @@ extension smb2_stat_64 {
         dic[.isRegularFileKey] = NSNumber(value: resourceType == .file)
         dic[.isSymbolicLinkKey] = NSNumber(value: resourceType == .link)
 
-        dic[.contentModificationDateKey] = Date(
-            timespec(tv_sec: Int(smb2_mtime), tv_nsec: Int(smb2_mtime_nsec))
-        )
-        dic[.attributeModificationDateKey] = Date(
-            timespec(tv_sec: Int(smb2_ctime), tv_nsec: Int(smb2_ctime_nsec))
-        )
-        dic[.contentAccessDateKey] = Date(
-            timespec(tv_sec: Int(smb2_atime), tv_nsec: Int(smb2_atime_nsec))
-        )
-        dic[.creationDateKey] = Date(
-            timespec(tv_sec: Int(smb2_btime), tv_nsec: Int(smb2_btime_nsec))
-        )
+        dic[.contentModificationDateKey] = Self.date(smb2_mtime, smb2_mtime_nsec)
+        dic[.attributeModificationDateKey] = Self.date(smb2_ctime, smb2_ctime_nsec)
+        dic[.contentAccessDateKey] = Self.date(smb2_atime, smb2_atime_nsec)
+        dic[.creationDateKey] = Self.date(smb2_btime, smb2_btime_nsec)
     }
 }
 

@@ -81,3 +81,59 @@ private struct RawReply: DecodableResponse {
         self.data = data
     }
 }
+
+final class FileDateTests: XCTestCase {
+    /// What libsmb2 makes of a FILETIME in a directory listing.
+    private func values(fileTime: UInt64) -> [URLResourceKey: any Sendable] {
+        var time = smb2_timeval()
+        smb2_win_to_timeval(fileTime, &time)
+        var stat = smb2_stat_64()
+        // The same implicit conversion to unsigned as in C.
+        let seconds = UInt64(bitPattern: Int64(time.tv_sec))
+        let nanoseconds = UInt64(time.tv_usec) * 1000
+        stat.smb2_btime = seconds
+        stat.smb2_btime_nsec = nanoseconds
+        stat.smb2_atime = seconds
+        stat.smb2_atime_nsec = nanoseconds
+        stat.smb2_mtime = seconds
+        stat.smb2_mtime_nsec = nanoseconds
+        stat.smb2_ctime = seconds
+        stat.smb2_ctime_nsec = nanoseconds
+        var result = [URLResourceKey: any Sendable]()
+        stat.populateResourceValue(&result)
+        return result
+    }
+
+    /// One such file used to crash the client whenever its folder was listed.
+    func testDatesBefore1970() {
+        let epoch: UInt64 = 116_444_736_000_000_000
+        for (seconds, expected) in [(-1.5, -1.5), (-315_619_200, -315_619_200), (0, 0), (1_700_000_000, 1_700_000_000)] {
+            let fileTime = UInt64(Int64(epoch) + Int64(seconds * 10_000_000))
+            let dates = values(fileTime: fileTime)
+            for key in [URLResourceKey.contentModificationDateKey, .creationDateKey, .contentAccessDateKey, .attributeModificationDateKey] {
+                XCTAssertEqual((dates[key] as? Date)?.timeIntervalSince1970 ?? .nan, expected, accuracy: 0.001)
+            }
+        }
+    }
+
+    /// Servers send 0 for a date they don't know.
+    func testEmptyDateIsNoDate() {
+        let dates = values(fileTime: 0)
+        XCTAssertNil(dates[.contentModificationDateKey])
+        XCTAssertNil(dates[.creationDateKey])
+        XCTAssertNotNil(dates[.fileSizeKey])
+    }
+
+    /// Every value the server can send, not only sensible ones.
+    func testExtremeDatesDoNotTrap() {
+        for fileTime in [10, 116_444_735_999_999_999, UInt64(Int64.max), UInt64(Int64.max) + 1, .max] {
+            XCTAssertNotNil(values(fileTime: fileTime)[.contentModificationDateKey])
+        }
+    }
+
+    func testDatesBefore1970AreWrittenBack() {
+        let time = timespec(Date(timeIntervalSince1970: -1.5))
+        XCTAssertEqual(time.tv_sec, -2)
+        XCTAssertEqual(time.tv_nsec, 500_000_000)
+    }
+}
