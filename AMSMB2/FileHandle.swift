@@ -23,10 +23,12 @@ var _O_SYNC: CInt { O_SYNC }
 
 
 #if os(Linux) || os(Android) || os(OpenBSD)
-let O_SYMLINK: CInt = O_NOFOLLOW
-#endif
+@inlinable
+var _O_SYMLINK: CInt { O_NOFOLLOW }
+#else
 @inlinable
 var _O_SYMLINK: CInt { O_SYMLINK }
+#endif
 
 extension FileDescriptor.OpenOptions {
     /// Indicates that each write operation is synchronous.
@@ -61,11 +63,11 @@ extension FileDescriptor.OpenOptions {
     ///
     /// The corresponding C constant is `O_SYMLINK`.
     @_alwaysEmitIntoClient
-    public static var symlink: OpenOptions { .init(rawValue: _O_SYMLINK) }
+    public static var symlink: FileDescriptor.OpenOptions { .init(rawValue: _O_SYMLINK) }
 
     @_alwaysEmitIntoClient
     @available(*, unavailable, renamed: "symlink")
-    public static var O_SYMLINK: OpenOptions { symlink }
+    public static var O_SYMLINK: FileDescriptor.OpenOptions { symlink }
 #endif
 }
 
@@ -109,7 +111,7 @@ final class SMB2FileHandle: @unchecked Sendable {
     ) throws {
         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
         defer { withExtendedLifetime(leaseData) {} }
-        let (_, result) = try path.replacingOccurrences(of: "/", with: "\\").withCString { path in
+        let (_, result) = try path.trimmedPath.replacingOccurrences(of: "/", with: "\\").withCString { path in
             try client.async_await_pdu(dataHandler: SMB2FileID.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
@@ -197,8 +199,8 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     var fileId: UUID {
-        // The handle belongs to the context: destroying the context (e.g. after a
-        // dropped connection) frees it, so only touch it while the context is alive.
+        // Destroying the context (e.g. when the connection drops) frees the
+        // handle, so it may only be dereferenced while the context is alive.
         let id = try? client.withThreadSafeContext { _ in
             try smb2_get_file_id(handle.unwrap()).unwrap().pointee
         }
@@ -422,17 +424,18 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
     
-    func changeNotify(for type: SMB2FileChangeType) throws -> [SMB2FileChangeInfo] {
+    /// - Parameter whileIdle: when given, waits for a change without a time
+    ///   limit and calls this about every second. It ends the wait by throwing.
+    func changeNotify(
+        for type: SMB2FileChangeType, whileIdle: (() throws -> Void)? = nil
+    ) throws -> [SMB2FileChangeInfo] {
+        // The handle stays ours: close()/deinit closes it. If this wait times
+        // out, that close also makes the server complete the pending request.
+        // An empty result means the server had too many changes to list.
         let handle = try self.handle.unwrap()
-        // The handle stays ours, but must not be closed while the request is
-        // outstanding. Give it up until the reply arrives; if the wait is
-        // abandoned (timeout) no reply is delivered, and the handle is freed with
-        // the context instead.
-        self.handle = nil
-        let (_, result) = try client.async_await(dataHandler: { client, dataPtr in
-            self.handle = handle
-            return try [SMB2FileChangeInfo](client, dataPtr)
-        }) { context, dataPtr in
+        let (_, result) = try client.async_await(
+            dataHandler: [SMB2FileChangeInfo].init, whileIdle: whileIdle
+        ) { context, dataPtr in
             smb2_notify_change_filehandle_async(
                 context, handle,
                 UInt16(type.contains([.recursive]) ? SMB2_CHANGE_NOTIFY_WATCH_TREE : 0),
@@ -870,6 +873,10 @@ extension smb2_stat_64 {
         static let file = Self(rawValue: SMB2_TYPE_FILE)
         static let directory = Self(rawValue: SMB2_TYPE_DIRECTORY)
         static let link = Self(rawValue: SMB2_TYPE_LINK)
+        static let fifo = Self(rawValue: SMB2_TYPE_FIFO)
+        static let characterDevice = Self(rawValue: SMB2_TYPE_CHARDEV)
+        static let blockDevice = Self(rawValue: SMB2_TYPE_BLOCKDEV)
+        static let socket = Self(rawValue: SMB2_TYPE_SOCKET)
         
         var urlResourceType: URLFileResourceType {
             switch self {
@@ -879,6 +886,14 @@ extension smb2_stat_64 {
                 .regular
             case .link:
                 .symbolicLink
+            case .fifo:
+                .namedPipe
+            case .characterDevice:
+                .characterSpecial
+            case .blockDevice:
+                .blockSpecial
+            case .socket:
+                .socket
             default:
                 .unknown
             }

@@ -10,11 +10,7 @@
 import Foundation
 import SMB2
 
-/// The entries of a directory.
-///
-/// They are copied while the reply is being handled: libsmb2 frees an open
-/// directory together with its context, which any other operation on the same
-/// connection can trigger when the connection drops.
+/// A snapshot of a directory's entries.
 struct SMB2Directory: RandomAccessCollection {
     struct Entry {
         let name: String
@@ -24,28 +20,33 @@ struct SMB2Directory: RandomAccessCollection {
     private let entries: [Entry]
 
     init(_ path: String, on client: SMB2Client) throws {
-        let (_, result) = try client.async_await(dataHandler: Self.read) { context, cbPtr -> Int32 in
-            smb2_opendir_async(context, path, SMB2Client.generic_handler, cbPtr)
-        }
-        self.entries = result.entries
-        // Without a context the directory is already gone.
-        try? client.withThreadSafeContext { context in
-            smb2_closedir(context, .init(result.handle))
+        // `opendir` already fetches the whole listing. Copy it out and close the
+        // directory before releasing the context: libsmb2 frees open directories
+        // along with the context, which another thread's request may cause.
+        self.entries = try client.withThreadSafeContext { context in
+            let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) { context, cbPtr -> Int32 in
+                smb2_opendir_async(context, path, SMB2Client.generic_handler, cbPtr)
+            }
+            let directory = UnsafeMutablePointer<smb2dir>(handle)
+            defer { smb2_closedir(context, directory) }
+
+            var entries = [Entry]()
+            while let entry = smb2_readdir(context, directory)?.pointee {
+                entries.append(Entry(name: String(cString: entry.name), st: entry.st))
+            }
+            return entries
         }
     }
 
-    private static func read(
-        _: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?
-    ) throws -> (handle: OpaquePointer, entries: [Entry]) {
-        let handle = try OpaquePointer(dataPtr.unwrap())
-        var entries = [Entry]()
-        while let entry = smb2_readdir(nil, .init(handle))?.pointee {
-            entries.append(Entry(name: String(cString: entry.name), st: entry.st))
-        }
-        return (handle, entries)
+    var startIndex: Int {
+        entries.startIndex
     }
 
-    var startIndex: Int { entries.startIndex }
-    var endIndex: Int { entries.endIndex }
-    subscript(index: Int) -> Entry { entries[index] }
+    var endIndex: Int {
+        entries.endIndex
+    }
+
+    subscript(index: Int) -> Entry {
+        entries[index]
+    }
 }

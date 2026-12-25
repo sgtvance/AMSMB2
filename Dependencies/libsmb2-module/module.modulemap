@@ -1,13 +1,10 @@
-// libsmb2 7.0.0 ships an include/module.modulemap that still lists the DCE/RPC
-// headers that moved to libdcerpc, so the module can't be built from it. This is
-// the same module without those headers; the header entries are symlinks into the
-// submodule.
 module SMB2 [system] [extern_c] {
     module LibSMB2 {
         header "apple/config.h"
         header "smb2/smb2-errors.h"
         header "smb2/smb2.h"
         header "smb2/libsmb2.h"
+        header "smb2/libsmb2-share-enum.h"
     }
 
     module Internal {
@@ -18,5 +15,5 @@ module SMB2 [system] [extern_c] {
         header "smb2/libsmb2-raw.h"
     }
 
-    export *
+    export SMB2
 }

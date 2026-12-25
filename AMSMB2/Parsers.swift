@@ -89,18 +89,6 @@ extension DecodableResponse {
             self = try Self(data: .init())
             return
         }
-// Check memory validity in order to prevent crash on invalid pointers
-#if canImport(Darwin)
-        let pageSize = sysconf(_SC_PAGESIZE)
-        let base = UnsafeMutableRawPointer(bitPattern: (size_t(bitPattern: output) / pageSize) * pageSize)
-        if msync(base, pageSize, MS_ASYNC) != 0 {
-            // The pointer is not backed by mapped memory: freeing it would
-            // crash exactly like reading it (smb2_free_data dereferences a
-            // header derived from it), so deliberately leak on this path.
-            self = try Self(data: .init())
-            return
-        }
-#endif
         defer { smb2_free_data(client.context, output) }
         // `output_count` is what the server put on the wire, but for these requests
         // libsmb2 hands out a decoded struct of its own instead of the wire bytes.
