@@ -26,9 +26,17 @@ private func fileName(postfix: String = "", name: String = #function) -> String 
 }
 
 class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
-    override func setUp() {
-        super.setUp()
-        // Put setup code here. This method is called before the invocation of each test method in the class.
+    /// Tests which don't connect to a server.
+    private static let offlineTests: Set<String> = ["testNSCodable", "testCoding", "testNSCopy"]
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // "-[SMB2ManagerTests testCoding]" on Darwin, "SMB2ManagerTests.testCoding" elsewhere.
+        let testName = name.split(whereSeparator: { " .[]".contains($0) }).last.map(String.init) ?? name
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["SMB_SERVER"] == nil && !Self.offlineTests.contains(testName),
+            "Set SMB_SERVER, SMB_SHARE, SMB_USER and SMB_PASSWORD to run."
+        )
     }
 
     override func tearDown() {
@@ -398,6 +406,43 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    func testResumeUpload() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        let size = 0x30_0000
+        let url = dummyFile(size: size)
+        let content = try Data(contentsOf: url)
+        let file = fileName()
+
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: url)
+            try? await smb.removeFile(atPath: file)
+            try await smb.disconnectShare(gracefully: true)
+        }
+
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        // An interrupted upload may have left anything from an empty file on.
+        for uploaded in [0, 0x12_3456, size] {
+            try? await smb.removeFile(atPath: file)
+            try await smb.write(data: content.prefix(uploaded), toPath: file, progress: nil)
+            try await smb.uploadItem(at: url, toPath: file, resuming: true, progress: nil)
+            let result = try await smb.contents(atPath: file)
+            XCTAssertEqual(result, content, "Resumed after \(uploaded) bytes.")
+        }
+
+        // A larger file is not a partial upload and must stay as it is.
+        let larger = content + Data([0])
+        try await smb.removeFile(atPath: file)
+        try await smb.write(data: larger, toPath: file, progress: nil)
+        do {
+            try await smb.uploadItem(at: url, toPath: file, resuming: true, progress: nil)
+            XCTFail("Upload must fail.")
+        } catch {
+            XCTAssertEqual((error as? POSIXError)?.code, .EEXIST)
+        }
+        let result = try await smb.contents(atPath: file)
+        XCTAssertEqual(result, larger)
     }
 
     func testUploadDownload() async throws {

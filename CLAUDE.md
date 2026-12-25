@@ -25,6 +25,8 @@ make linuxtest              # Uses local volume mount
 make cleanlinuxtest         # Clean Docker build
 ```
 
+Most of `SMB2ManagerTests` needs a server and is skipped unless `SMB_SERVER` (e.g. `smb://host`), `SMB_SHARE`, `SMB_USER` and `SMB_PASSWORD` are set; `SMB_ENCRYPTED=1` runs it with encryption.
+
 ## Architecture
 
 ### Core Components
@@ -45,7 +47,7 @@ make cleanlinuxtest         # Clean Docker build
 
 ### Dependencies
 
-- **libsmb2** - C library in `Dependencies/libsmb2/`, compiled as a Swift package target
+- **libsmb2** - C library in `Dependencies/libsmb2/`, compiled as a Swift package target. Its headers are exposed through `Dependencies/libsmb2-module/` (our module map plus symlinks), because the module map shipped with 7.0.0 is broken
 - **swift-atomics** - Used in tests only
 
 ## Code Style

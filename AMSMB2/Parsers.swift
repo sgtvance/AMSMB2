@@ -25,20 +25,16 @@ extension String {
 extension Array where Element == SMB2Share {
     init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
         defer { smb2_free_data(client.context, dataPtr) }
-        let result = try dataPtr.unwrap().assumingMemoryBound(to: srvsvc_NetrShareEnum_rep.self).pointee
-        self = Array(result.ses.ShareInfo.Level1.Buffer.pointee)
-    }
-
-    init(_ ctr1: srvsvc_SHARE_INFO_1_carray) {
-        self = [srvsvc_SHARE_INFO_1](
-            UnsafeBufferPointer(start: ctr1.share_info_1, count: Int(ctr1.max_count))
+        let reply = try dataPtr.unwrap().assumingMemoryBound(to: smb2_share_enum_reply.self).pointee
+        self = UnsafeBufferPointer(
+            start: reply.share_info.info_1, count: Int(reply.entries_read)
         ).map {
-            // A NULL unique pointer on the wire leaves `utf8` nil (e.g. a share
-            // with no remark); don't crash on it.
+            // A NULL unique pointer on the wire leaves the string nil (e.g. a
+            // share with no remark); don't crash on it.
             SMB2Share(
-                name: $0.netname.utf8.map { String(cString: $0) } ?? "",
+                name: $0.netname.map { String(cString: $0) } ?? "",
                 props: .init(rawValue: $0.type),
-                comment: $0.remark.utf8.map { String(cString: $0) } ?? ""
+                comment: $0.remark.map { String(cString: $0) } ?? ""
             )
         }
     }
@@ -90,20 +86,22 @@ extension DecodableResponse {
             self = try Self(data: .init())
             return
         }
-// Check memory validity in order to prevent crash on invalid pointers
-#if canImport(Darwin)
-        let pageSize = sysconf(_SC_PAGESIZE)
-        let base = UnsafeMutableRawPointer(bitPattern: (size_t(bitPattern: output) / pageSize) * pageSize)
-        if msync(base, pageSize, MS_ASYNC) != 0 {
-            // The pointer is not backed by mapped memory: freeing it would
-            // crash exactly like reading it (smb2_free_data dereferences a
-            // header derived from it), so deliberately leak on this path.
-            self = try Self(data: .init())
-            return
-        }
-#endif
         defer { smb2_free_data(client.context, output) }
-        let data = Data(bytes: output, count: Int(reply.output_count))
+        // For these commands libsmb2 replaces the raw output with a fixed-size
+        // struct, which is shorter than the length the server reported.
+        let count: Int
+        switch reply.ctl_code {
+        case IOCtl.Command.srvRequestResumeKey.rawValue:
+            count = MemoryLayout<smb2_srv_copychunk_resume_key>.size
+        case IOCtl.Command.srvCopyChunk.rawValue, IOCtl.Command.srvCopyChunkWrite.rawValue:
+            count = MemoryLayout<smb2_srv_copychunk_reply>.size
+        case IOCtl.Command.getReparsePoint.rawValue:
+            // A parsed struct holding pointers; the raw bytes are gone.
+            count = 0
+        default:
+            count = Int(reply.output_count)
+        }
+        let data = Data(bytes: output, count: count)
         self = try Self(data: data)
     }
 }

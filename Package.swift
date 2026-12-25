@@ -31,26 +31,31 @@ let package = Package(
     targets: [
         .target(
             name: "libsmb2",
-            path: "Dependencies/libsmb2",
+            path: "Dependencies",
             exclude: [
-                "lib/CMakeLists.txt",
-                "lib/libsmb2.syms",
-                "lib/Makefile.am",
-                "lib/Makefile.AMIGA",
-                "lib/Makefile.AMIGA_AROS",
-                "lib/Makefile.AMIGA_OS3",
-                "lib/Makefile.PS3_PPU",
-                "lib/ps2",
+                "libsmb2/lib/CMakeLists.txt",
+                "libsmb2/lib/libsmb2.syms",
+                "libsmb2/lib/Makefile.am",
+                "libsmb2/lib/Makefile.AMIGA",
+                "libsmb2/lib/Makefile.AMIGA_AROS",
+                "libsmb2/lib/Makefile.AMIGA_OS3",
+                "libsmb2/lib/Makefile.PS3_PPU",
+                "libsmb2/lib/dreamcast",
+                "libsmb2/lib/ps2",
             ],
             sources: [
-                "lib",
+                "libsmb2/lib",
             ],
-            publicHeadersPath: "include",
+            // libsmb2 7.0.0's own module map lists DCE/RPC headers that moved
+            // out of its include directory, so the package provides one next to
+            // links to the headers. All header lookups must go through that
+            // directory: clang would pick up the broken map from the real one.
+            publicHeadersPath: "libsmb2-module",
             cSettings: [
-                .headerSearchPath("include"),
-                .headerSearchPath("include/apple"),
-                .headerSearchPath("include/smb2"),
-                .headerSearchPath("lib"),
+                .headerSearchPath("libsmb2-module"),
+                .headerSearchPath("libsmb2-module/apple"),
+                .headerSearchPath("libsmb2-module/smb2"),
+                .headerSearchPath("libsmb2/lib"),
                 .define("_U_", to: "__attribute__((unused))"),
                 .define("HAVE_CONFIG_H", to: "1"),
             ],

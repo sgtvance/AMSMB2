@@ -23,10 +23,12 @@ var _O_SYNC: CInt { O_SYNC }
 
 
 #if os(Linux) || os(Android) || os(OpenBSD)
-let O_SYMLINK: CInt = O_NOFOLLOW
-#endif
+@inlinable
+var _O_SYMLINK: CInt { O_NOFOLLOW }
+#else
 @inlinable
 var _O_SYMLINK: CInt { O_SYMLINK }
+#endif
 
 extension FileDescriptor.OpenOptions {
     /// Indicates that each write operation is synchronous.
@@ -61,11 +63,11 @@ extension FileDescriptor.OpenOptions {
     ///
     /// The corresponding C constant is `O_SYMLINK`.
     @_alwaysEmitIntoClient
-    public static var symlink: OpenOptions { .init(rawValue: _O_SYMLINK) }
+    public static var symlink: FileDescriptor.OpenOptions { .init(rawValue: _O_SYMLINK) }
 
     @_alwaysEmitIntoClient
     @available(*, unavailable, renamed: "symlink")
-    public static var O_SYMLINK: OpenOptions { symlink }
+    public static var O_SYMLINK: FileDescriptor.OpenOptions { symlink }
 #endif
 }
 
@@ -109,7 +111,7 @@ final class SMB2FileHandle: @unchecked Sendable {
     ) throws {
         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
         defer { withExtendedLifetime(leaseData) {} }
-        let (_, result) = try path.replacingOccurrences(of: "/", with: "\\").withCString { path in
+        let (_, result) = try path.trimmedPath.replacingOccurrences(of: "/", with: "\\").withCString { path in
             try client.async_await_pdu(dataHandler: SMB2FileID.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
@@ -197,7 +199,12 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     var fileId: UUID {
-        .init(uuid: (try? smb2_get_file_id(handle.unwrap()).unwrap().pointee) ?? compound_file_id)
+        // Destroying the context (e.g. when the connection drops) frees the
+        // handle, so it may only be dereferenced while the context is alive.
+        let id = try? client.withThreadSafeContext { _ in
+            try smb2_get_file_id(handle.unwrap()).unwrap().pointee
+        }
+        return .init(uuid: id ?? compound_file_id)
     }
 
     func close() throws {
@@ -234,25 +241,25 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
     
     func set(stat: smb2_stat_64, attributes: Attributes) throws {
-        let bfi = smb2_file_basic_info(
-            creation_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_btime),
-                tv_usec: .init(stat.smb2_btime_nsec / 1000)
-            ),
-            last_access_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_atime),
-                tv_usec: .init(stat.smb2_atime_nsec / 1000)
-            ),
-            last_write_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_mtime),
-                tv_usec: .init(stat.smb2_mtime_nsec / 1000)
-            ),
-            change_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_ctime),
-                tv_usec: .init(stat.smb2_ctime_nsec / 1000)
-            ),
-            file_attributes: attributes.rawValue
+        // The `*_time_raw` fields are only filled in when decoding a reply.
+        var bfi = smb2_file_basic_info()
+        bfi.creation_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_btime),
+            tv_usec: .init(stat.smb2_btime_nsec / 1000)
         )
+        bfi.last_access_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_atime),
+            tv_usec: .init(stat.smb2_atime_nsec / 1000)
+        )
+        bfi.last_write_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_mtime),
+            tv_usec: .init(stat.smb2_mtime_nsec / 1000)
+        )
+        bfi.change_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_ctime),
+            tv_usec: .init(stat.smb2_ctime_nsec / 1000)
+        )
+        bfi.file_attributes = attributes.rawValue
         try setInfo(bfi, infoClass: .basic)
     }
 
@@ -417,13 +424,18 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
     
-    func changeNotify(for type: SMB2FileChangeType) throws -> [SMB2FileChangeInfo] {
+    /// - Parameter whileIdle: when given, waits for a change without a time
+    ///   limit and calls this about every second. It ends the wait by throwing.
+    func changeNotify(
+        for type: SMB2FileChangeType, whileIdle: (() throws -> Void)? = nil
+    ) throws -> [SMB2FileChangeInfo] {
+        // The handle stays ours: close()/deinit closes it. If this wait times
+        // out, that close also makes the server complete the pending request.
+        // An empty result means the server had too many changes to list.
         let handle = try self.handle.unwrap()
-        // With loop == 0, libsmb2's notify_change_cb closes and frees this
-        // handle itself once the request completes; drop our reference first
-        // so close()/deinit can't close it a second time (use-after-free).
-        self.handle = nil
-        let (_, result) = try client.async_await(dataHandler: [SMB2FileChangeInfo].init) { context, dataPtr in
+        let (_, result) = try client.async_await(
+            dataHandler: [SMB2FileChangeInfo].init, whileIdle: whileIdle
+        ) { context, dataPtr in
             smb2_notify_change_filehandle_async(
                 context, handle,
                 UInt16(type.contains([.recursive]) ? SMB2_CHANGE_NOTIFY_WATCH_TREE : 0),
@@ -861,6 +873,10 @@ extension smb2_stat_64 {
         static let file = Self(rawValue: SMB2_TYPE_FILE)
         static let directory = Self(rawValue: SMB2_TYPE_DIRECTORY)
         static let link = Self(rawValue: SMB2_TYPE_LINK)
+        static let fifo = Self(rawValue: SMB2_TYPE_FIFO)
+        static let characterDevice = Self(rawValue: SMB2_TYPE_CHARDEV)
+        static let blockDevice = Self(rawValue: SMB2_TYPE_BLOCKDEV)
+        static let socket = Self(rawValue: SMB2_TYPE_SOCKET)
         
         var urlResourceType: URLFileResourceType {
             switch self {
@@ -870,6 +886,14 @@ extension smb2_stat_64 {
                 .regular
             case .link:
                 .symbolicLink
+            case .fifo:
+                .namedPipe
+            case .characterDevice:
+                .characterSpecial
+            case .blockDevice:
+                .blockSpecial
+            case .socket:
+                .socket
             default:
                 .unknown
             }

@@ -10,11 +10,13 @@ USER nonroot
 
 # Change working dir to /usr/src/app
 WORKDIR /home/nonroot/src/app
-VOLUME /home/nonroot/src/app
 
 COPY AMSMB2 ./AMSMB2
 COPY AMSMB2Tests ./AMSMB2Tests
+COPY Dependencies ./Dependencies
 COPY Package.swift ./
-COPY Package@swift-6.0.swift ./
+
+# After the files are copied: later changes to a volume may be discarded
+VOLUME /home/nonroot/src/app
 
 ENTRYPOINT ["swift", "test"]
