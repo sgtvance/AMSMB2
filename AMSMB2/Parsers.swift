@@ -25,20 +25,19 @@ extension String {
 extension Array where Element == SMB2Share {
     init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
         defer { smb2_free_data(client.context, dataPtr) }
-        let result = try dataPtr.unwrap().assumingMemoryBound(to: srvsvc_NetrShareEnum_rep.self).pointee
-        self = Array(result.ses.ShareInfo.Level1.Buffer.pointee)
-    }
-
-    init(_ ctr1: srvsvc_SHARE_INFO_1_carray) {
-        self = [srvsvc_SHARE_INFO_1](
-            UnsafeBufferPointer(start: ctr1.share_info_1, count: Int(ctr1.max_count))
+        let reply = try dataPtr.unwrap().assumingMemoryBound(to: smb2_share_enum_reply.self).pointee
+        guard reply.level == SMB2_SHARE_INFO_1.rawValue else {
+            throw POSIXError(.badMessage, description: "Unexpected share info level.")
+        }
+        self = UnsafeBufferPointer(
+            start: reply.share_info.info_1, count: Int(reply.entries_read)
         ).map {
-            // A NULL unique pointer on the wire leaves `utf8` nil (e.g. a share
+            // A NULL unique pointer on the wire is imported as nil (e.g. a share
             // with no remark); don't crash on it.
             SMB2Share(
-                name: $0.netname.utf8.map { String(cString: $0) } ?? "",
+                name: $0.netname.map { String(cString: $0) } ?? "",
                 props: .init(rawValue: $0.type),
-                comment: $0.remark.utf8.map { String(cString: $0) } ?? ""
+                comment: $0.remark.map { String(cString: $0) } ?? ""
             )
         }
     }
@@ -103,7 +102,22 @@ extension DecodableResponse {
         }
 #endif
         defer { smb2_free_data(client.context, output) }
-        let data = Data(bytes: output, count: Int(reply.output_count))
+        // `output_count` is what the server put on the wire, but for these requests
+        // libsmb2 hands out a decoded struct of its own instead of the wire bytes.
+        // Never read past it.
+        let available: Int
+        switch reply.ctl_code {
+        case UInt32(SMB2_FSCTL_SRV_REQUEST_RESUME_KEY):
+            available = MemoryLayout<smb2_srv_copychunk_resume_key>.size
+        case UInt32(SMB2_FSCTL_SRV_COPYCHUNK), UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE):
+            available = MemoryLayout<smb2_srv_copychunk_reply>.size
+        case UInt32(SMB2_FSCTL_GET_REPARSE_POINT):
+            // Holds pointers, not the reparse buffer; use readlink() for the target.
+            throw POSIXError(.notSupported, description: "Raw reparse data is not available.")
+        default:
+            available = Int(reply.output_count)
+        }
+        let data = Data(bytes: output, count: min(available, Int(reply.output_count)))
         self = try Self(data: data)
     }
 }

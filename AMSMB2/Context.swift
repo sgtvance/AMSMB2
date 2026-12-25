@@ -94,8 +94,12 @@ extension SMB2Client {
         }
     }
     
+    /// A client context is usable as long as it exists and has a socket.
+    ///
+    /// Don't use `smb2_context_active()` here: since libsmb2 7.0.0 it only knows
+    /// contexts accepted by a libsmb2 *server* and is always 0 for a client.
     var isActive: Bool {
-        (try? smb2_context_active(context.unwrap())) == 1 && fileDescriptor.isValidSocket
+        context != nil && fileDescriptor.isValidSocket
     }
     
     var timeout: TimeInterval {
@@ -164,15 +168,30 @@ extension SMB2Client {
         }
     }
 
+    /// Whether traffic is encrypted. Setting it to `true` makes encryption mandatory.
+    ///
+    /// `false` means "not required", not "never": `smb2_set_seal(context, 0)` would
+    /// make libsmb2 7 refuse encryption even to servers and shares that insist on it,
+    /// so the default (use it when the server asks for it) is restored instead.
     var seal: Bool {
         get {
             context?.pointee.seal ?? 0 != 0
         }
         set {
             try? withThreadSafeContext { context in
-                smb2_set_seal(context, newValue ? 1 : 0)
+                if newValue {
+                    smb2_set_seal(context, 1)
+                } else {
+                    context.pointee.seal = 0
+                    context.pointee.seal_requested = Int8(SMB2_SEAL_MAYBE)
+                }
             }
         }
+    }
+
+    /// Whether encryption was demanded by `seal = true`.
+    var isSealRequired: Bool {
+        context?.pointee.seal_requested == Int8(SMB2_SEAL_MUST)
     }
 
     var authentication: Security {
@@ -268,6 +287,32 @@ extension SMB2Client {
                 context, server, share, user, SMB2Client.generic_handler, cbPtr
             )
         }
+        if isSealRequired {
+            try verifySealed()
+        }
+    }
+
+    /// Makes sure a connection that must be encrypted really is.
+    ///
+    /// libsmb2 no longer rejects a server for lacking the encryption capability; it
+    /// relies on the encrypted tree connect failing instead. That leaves sessions
+    /// without a secret (anonymous logon), whose keys anybody can derive.
+    private func verifySealed() throws {
+        let isSealed = try withThreadSafeContext { context -> Bool in
+            let smb2 = context.pointee
+            guard smb2.seal != 0, smb2.enc_keys_ready != 0,
+                  smb2.dialect >= UInt16(SMB2_VERSION_0300.rawValue),
+                  let key = smb2.session_key, smb2.session_key_size > 0
+            else { return false }
+            return UnsafeBufferPointer(start: key, count: Int(smb2.session_key_size))
+                .contains { $0 != 0 }
+        }
+        guard isSealed else {
+            try? disconnect()
+            throw POSIXError(
+                .permissionDenied, description: "Encryption is required but not available."
+            )
+        }
     }
 
     func disconnect() throws {
@@ -290,9 +335,17 @@ extension SMB2Client {
 
 extension SMB2Client {
     func shareEnum() throws -> [SMB2Share] {
-        try async_await(dataHandler: [SMB2Share].init) { context, cbPtr -> Int32 in
-            smb2_share_enum_async(context, SHARE_INFO_1, SMB2Client.generic_handler, cbPtr)
-        }.data
+        let (status, shares) = try async_await(dataHandler: [SMB2Share].init) { context, cbPtr -> Int32 in
+            smb2_share_enum_async(context, SMB2_SHARE_INFO_1, SMB2Client.generic_handler, cbPtr)
+        }
+        // A positive status is the WERROR of a request the server refused.
+        if status > 0, shares.isEmpty {
+            throw POSIXError(
+                status == 5 ? .permissionDenied : .ioError,
+                description: "Listing shares failed with WERROR \(status)."
+            )
+        }
+        return shares
     }
 
     func shareEnumSwift() throws -> [SMB2Share] {
@@ -594,7 +647,11 @@ extension SMB2Client {
             cb.keepAlive = keepAlive
             var resultData: DataType?
             var dataHandlerError: (any Error)?
-            cb.dataHandler = { ptr in
+            cb.dataHandler = { [unowned cb] ptr in
+                // An error reply carries an `smb2_error_reply`, not the reply
+                // structure the handler expects; the status is thrown below.
+                guard cb.status.severity != .error, cb.status.rawValue != SMB2_STATUS_STOPPED_ON_SYMLINK
+                else { return }
                 do {
                     resultData = try dataHandler(self, ptr)
                 } catch {
@@ -714,15 +771,17 @@ struct ShareProperties: RawRepresentable {
     let rawValue: UInt32
 
     var type: ShareType {
-        ShareType(rawValue: rawValue & 0x0fff_ffff)!
+        // Only the low two bits hold the type; the others are flags, and all of them
+        // come from the server.
+        ShareType(rawValue: rawValue & 0x3)!
     }
 
     var isTemporary: Bool {
-        rawValue & UInt32(bitPattern: SHARE_TYPE_TEMPORARY) != 0
+        rawValue & UInt32(SMB2_SHARE_TYPE_TEMPORARY) != 0
     }
 
     var isHidden: Bool {
-        rawValue & SHARE_TYPE_HIDDEN != 0
+        rawValue & SMB2_SHARE_TYPE_HIDDEN != 0
     }
 }
 

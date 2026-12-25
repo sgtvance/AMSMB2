@@ -197,7 +197,12 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     var fileId: UUID {
-        .init(uuid: (try? smb2_get_file_id(handle.unwrap()).unwrap().pointee) ?? compound_file_id)
+        // The handle belongs to the context: destroying the context (e.g. after a
+        // dropped connection) frees it, so only touch it while the context is alive.
+        let id = try? client.withThreadSafeContext { _ in
+            try smb2_get_file_id(handle.unwrap()).unwrap().pointee
+        }
+        return .init(uuid: id ?? compound_file_id)
     }
 
     func close() throws {
@@ -234,25 +239,25 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
     
     func set(stat: smb2_stat_64, attributes: Attributes) throws {
-        let bfi = smb2_file_basic_info(
-            creation_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_btime),
-                tv_usec: .init(stat.smb2_btime_nsec / 1000)
-            ),
-            last_access_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_atime),
-                tv_usec: .init(stat.smb2_atime_nsec / 1000)
-            ),
-            last_write_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_mtime),
-                tv_usec: .init(stat.smb2_mtime_nsec / 1000)
-            ),
-            change_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_ctime),
-                tv_usec: .init(stat.smb2_ctime_nsec / 1000)
-            ),
-            file_attributes: attributes.rawValue
+        // The `*_raw` members are only filled in on replies, never sent.
+        var bfi = smb2_file_basic_info()
+        bfi.creation_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_btime),
+            tv_usec: .init(stat.smb2_btime_nsec / 1000)
         )
+        bfi.last_access_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_atime),
+            tv_usec: .init(stat.smb2_atime_nsec / 1000)
+        )
+        bfi.last_write_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_mtime),
+            tv_usec: .init(stat.smb2_mtime_nsec / 1000)
+        )
+        bfi.change_time = smb2_timeval(
+            tv_sec: .init(stat.smb2_ctime),
+            tv_usec: .init(stat.smb2_ctime_nsec / 1000)
+        )
+        bfi.file_attributes = attributes.rawValue
         try setInfo(bfi, infoClass: .basic)
     }
 
@@ -419,11 +424,15 @@ final class SMB2FileHandle: @unchecked Sendable {
     
     func changeNotify(for type: SMB2FileChangeType) throws -> [SMB2FileChangeInfo] {
         let handle = try self.handle.unwrap()
-        // With loop == 0, libsmb2's notify_change_cb closes and frees this
-        // handle itself once the request completes; drop our reference first
-        // so close()/deinit can't close it a second time (use-after-free).
+        // The handle stays ours, but must not be closed while the request is
+        // outstanding. Give it up until the reply arrives; if the wait is
+        // abandoned (timeout) no reply is delivered, and the handle is freed with
+        // the context instead.
         self.handle = nil
-        let (_, result) = try client.async_await(dataHandler: [SMB2FileChangeInfo].init) { context, dataPtr in
+        let (_, result) = try client.async_await(dataHandler: { client, dataPtr in
+            self.handle = handle
+            return try [SMB2FileChangeInfo](client, dataPtr)
+        }) { context, dataPtr in
             smb2_notify_change_filehandle_async(
                 context, handle,
                 UInt16(type.contains([.recursive]) ? SMB2_CHANGE_NOTIFY_WATCH_TREE : 0),

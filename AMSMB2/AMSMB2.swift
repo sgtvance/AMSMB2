@@ -2296,7 +2296,7 @@ extension SMB2Manager {
         var contents = [[URLResourceKey: any Sendable]]()
         let dir = try SMB2Directory(path.trimmedPath, on: client)
         for ent in dir {
-            let name = String(cString: ent.name)
+            let name = ent.name
             if [".", ".."].contains(name) { continue }
             var result = [URLResourceKey: any Sendable]()
             result[.nameKey] = name
